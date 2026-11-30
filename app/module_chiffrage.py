@@ -2607,6 +2607,10 @@ def _conserver_saisie():
     on reconduit la saisie du devis en cours pour pouvoir naviguer sans rien perdre."""
     for cle in list(st.session_state):
         c = str(cle)
+        # Les boutons (galerie de modeles : cles `*_pick_*`) n'acceptent pas qu'on
+        # reecrive leur valeur via session_state -> StreamlitValueAssignmentNotAllowedError.
+        if "_pick_" in c:
+            continue
         if c.startswith(("nd_", "f_")) and not c.startswith(_CLES_NON_CONSERVEES):
             st.session_state[cle] = st.session_state[cle]
 
