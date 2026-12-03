@@ -6,6 +6,7 @@
 
 import json
 import hashlib
+import re
 import secrets as pysecrets
 import smtplib
 import ssl
@@ -2566,6 +2567,49 @@ def lignes_depuis_editeur(df):
     return lignes, erreurs
 
 
+def _num_fr(x) -> float:
+    """Nombre tolérant au format français copié depuis Excel : « 1 200,00 », « 24,5 »,
+    « 1.200,00 € », espaces insécables et symbole € acceptés."""
+    s = str(x or "")
+    s = re.sub(r"[^\d,.\-]", "", s.replace("\xa0", "").replace(" ", "").replace(" ", ""))
+    if not s:
+        return 0.0
+    if "," in s and "." in s:          # le dernier séparateur rencontré = la décimale
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")   # 1.200,00 -> 1200.00
+        else:
+            s = s.replace(",", "")                      # 1,200.00 -> 1200.00
+    elif "," in s:
+        s = s.replace(",", ".")                         # 24,5 -> 24.5
+    try:
+        return float(s)
+    except ValueError:
+        return 0.0
+
+
+def lignes_depuis_colle(texte) -> list:
+    """Bloc copié depuis Excel -> lignes de devis. Une ligne par poste ; colonnes
+    séparées par une tabulation (copie directe d'Excel) ou un « ; ». Ordre des
+    colonnes : Désignation [, Quantité, Unité, PU HT]. La désignation seule suffit."""
+    lignes = []
+    for brute in (texte or "").replace("\r", "").split("\n"):
+        if not brute.strip():
+            continue
+        sep = "\t" if "\t" in brute else (";" if ";" in brute else None)
+        cols = [c.strip() for c in (brute.split(sep) if sep else [brute])]
+        desig = cols[0] if cols else ""
+        if not desig:
+            continue
+        qte = _num_fr(cols[1]) if len(cols) > 1 and cols[1] else 1.0
+        unite = (cols[2] if len(cols) > 2 and cols[2] else "u")
+        pu = _num_fr(cols[3]) if len(cols) > 3 and cols[3] else 0.0
+        lignes.append({"_id": pysecrets.token_hex(4), "groupe": "", "designation": desig,
+                       "unite": unite, "quantite": qte, "prix_unitaire": pu,
+                       "prix_fourniture": pu, "mo_unit": 0.0, "mo_active": False,
+                       "montant_ht": qte * pu, "option": False})
+    return lignes
+
+
 def _figer_edition(etat, df):
     """Remplace la source de l'éditeur et change sa clé (sinon Streamlit
     ré-appliquerait les anciennes modifications sur la nouvelle source)."""
@@ -2652,6 +2696,8 @@ def dialog_modifier_devis(numero, taux_horaire):
     st.markdown("**Lignes du devis**")
     st.caption("« + » sous le tableau = ligne vide · cocher une ligne puis 🗑️ = suppression · "
                "pour réordonner, change « Ordre » puis « Appliquer l'ordre ».")
+    st.caption("📋 Comme dans Excel : sélectionne des cases (ou une ligne) puis **Ctrl+C** / **Ctrl+V** "
+               "pour copier-coller et dupliquer.")
     st.caption("✏️ Dans une désignation : **…** pour le gras, --…-- pour le souligné (rendu sur le PDF).")
     st.caption("☑️ Coche « Option » pour une ligne en supplément : son prix s'affiche mais ne compte "
                "pas dans le total ; le client coche la case ☐ sur le PDF s'il la retient.")
@@ -2701,6 +2747,27 @@ def dialog_modifier_devis(numero, taux_horaire):
                             "mo_unit": mo, "mo_active": True}
                 _figer_edition(etat, pd.concat([edite, pd.DataFrame([nouvelle])], ignore_index=True))
                 st.rerun(scope="fragment")
+
+    with st.expander("📋 Coller des lignes depuis Excel"):
+        st.caption("Dans Excel, sélectionne tes lignes (colonnes **Désignation, Qté, Unité, PU HT**) "
+                   "et copie-les (Ctrl+C), puis colle-les ici (Ctrl+V). La désignation seule suffit.")
+        gen = etat.get("colle_gen", 0)
+        colle = st.text_area("Colle ici (Ctrl+V)", key=f"ed_colle_{etat['jeton']}_{gen}", height=120,
+                             placeholder="Pose PAC air/eau ; 1 ; ens ; 9000\nDépose chaudière ; 1 ; u ; 500")
+        if st.button("➕ Ajouter ces lignes", key=f"ed_colle_btn_{etat['jeton']}_{gen}"):
+            nouvelles = lignes_depuis_colle(colle)
+            if nouvelles:
+                maxordre = _num(edite["ordre"].max()) if len(edite) else 0.0
+                rows = [{"ordre": maxordre + i, "option": False, "groupe": "",
+                         "designation": lg["designation"], "unite": lg["unite"],
+                         "quantite": lg["quantite"], "prix_unitaire": lg["prix_unitaire"],
+                         "prix_fourniture": lg["prix_unitaire"], "mo_unit": 0.0, "mo_active": False}
+                        for i, lg in enumerate(nouvelles, start=1)]
+                etat["colle_gen"] = gen + 1
+                _figer_edition(etat, pd.concat([edite, pd.DataFrame(rows)], ignore_index=True))
+                st.rerun(scope="fragment")
+            else:
+                st.warning("Rien à ajouter : colle au moins une désignation.")
 
     maj = editeur_mise_en_forme_ligne(
         [(i, edite.iloc[i]["designation"]) for i in range(len(edite))], "ed")
@@ -2882,7 +2949,7 @@ def postes_frequents(biblio, devis, favoris, n=NB_POSTES_FREQUENTS) -> list:
 
 TAUX_HORAIRE_DEFAUT = 45.0
 _CLES_NON_CONSERVEES = ("nd_fav_", "nd_x_", "nd_pdf", "nd_excel", "nd_recherche",
-                        "nd_favoris_sel", "nd_grille_", "nd_fmt_")
+                        "nd_favoris_sel", "nd_grille_", "nd_fmt_", "nd_colle")
 
 
 def _conserver_saisie():
@@ -3213,11 +3280,30 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
                 st.session_state["flash"] = "Postes fréquents enregistrés."
                 st.rerun()
 
+    with st.expander("📋 Coller des lignes depuis Excel"):
+        st.caption("Dans Excel, sélectionne tes lignes (colonnes **Désignation, Qté, Unité, PU HT**) "
+                   "et copie-les (Ctrl+C), puis colle-les ici (Ctrl+V) : chaque ligne devient une ligne "
+                   "du devis. La désignation seule suffit ; les autres colonnes sont facultatives.")
+        gen = st.session_state.setdefault("nd_colle_gen", 0)
+        colle = st.text_area("Colle ici (Ctrl+V)", key=f"nd_colle_{gen}", height=120,
+                             placeholder="Pose PAC air/eau ; 1 ; ens ; 9000\nDépose chaudière ; 1 ; u ; 500")
+        if st.button("➕ Ajouter ces lignes au devis", key=f"nd_colle_btn_{gen}"):
+            nouvelles = lignes_depuis_colle(colle)
+            if nouvelles:
+                st.session_state.devis_lignes = st.session_state.devis_lignes + nouvelles
+                st.session_state["nd_colle_gen"] = gen + 1
+                _bump_grille()
+                st.rerun()
+            else:
+                st.warning("Rien à ajouter : colle au moins une désignation.")
+
     # ---- ③ Lignes du devis (grille façon Excel) ----
     st.markdown("#### ③ Lignes du devis")
     st.caption("Édite directement dans le tableau, comme dans Excel : clique une case et modifie-la, "
                "ajoute une ligne avec le + en bas, supprime en cochant une ligne puis « 🗑 ». "
                "Le total de chaque ligne et les totaux se recalculent tout seuls.")
+    st.caption("📋 Comme dans Excel : sélectionne des cases (ou une ligne entière) puis **Ctrl+C** pour "
+               "copier et **Ctrl+V** pour coller — pratique pour dupliquer une ligne.")
     st.caption("✏️ Mise en forme d'une désignation sur le PDF : entoure le texte de **…** pour le "
                "**gras**, de --…-- pour le souligné. Ex. : `Pose **comprise** --option--`.")
     st.caption("☑️ Coche « Option » sur une ligne pour la proposer en supplément : son prix s'affiche "
