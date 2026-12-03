@@ -732,6 +732,40 @@ def sauvegarde_base_excel() -> bytes:
                            "Factures": charger_factures()})
 
 
+def _runs_mise_en_forme(texte):
+    """Découpe un texte balisé **gras** / --souligné-- en segments (texte, gras, souligné).
+    Mêmes marqueurs que le PDF (markdown fpdf2) pour un rendu identique."""
+    segments, buf, gras, souligne, i = [], [], False, False, 0
+    s = str(texte)
+    while i < len(s):
+        if s[i:i + 2] == "**":
+            if buf:
+                segments.append(("".join(buf), gras, souligne)); buf = []
+            gras = not gras; i += 2
+        elif s[i:i + 2] == "--":
+            if buf:
+                segments.append(("".join(buf), gras, souligne)); buf = []
+            souligne = not souligne; i += 2
+        else:
+            buf.append(s[i]); i += 1
+    if buf:
+        segments.append(("".join(buf), gras, souligne))
+    return segments
+
+
+def _cellule_designation(texte, taille=9):
+    """Valeur de cellule Excel : texte simple si aucun marqueur, sinon texte riche
+    (gras/souligné partiels) rendu directement dans Excel — plus de ** ni -- visibles."""
+    segments = _runs_mise_en_forme(texte)
+    if not any(g or u for _, g, u in segments):
+        return "".join(t for t, _, _ in segments)   # aucun marqueur : texte brut
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+    from openpyxl.cell.text import InlineFont
+    blocs = [TextBlock(InlineFont(b=g, u="single" if u else None, sz=taille), t)
+             for t, g, u in segments if t]
+    return CellRichText(blocs)
+
+
 def generer_excel_devis(entreprise, infos, lignes, totaux) -> bytes:
     """Devis Excel mis en forme (en-tête société, destinataire, tableau, totaux),
     calibré pour tenir sur une seule page A4 à l'impression / l'export PDF."""
@@ -825,7 +859,8 @@ def generer_excel_devis(entreprise, infos, lignes, totaux) -> bytes:
 
     forfait = bool(infos.get("forfait"))
     for lg in lignes:
-        sc(f"A{r}", lg.get("designation") or "", font=Font(size=9), border_=border, wrap=True)
+        sc(f"A{r}", _cellule_designation(lg.get("designation") or ""),
+           font=Font(size=9), border_=border, wrap=True)
         sc(f"B{r}", lg.get("quantite") or 0, font=Font(size=9), align="center", border_=border)
         sc(f"C{r}", lg.get("unite") or "", font=Font(size=9), align="center", border_=border)
         d = sc(f"D{r}", "" if forfait else (lg.get("prix_unitaire") or 0),
