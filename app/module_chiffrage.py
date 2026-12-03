@@ -2730,21 +2730,34 @@ def grille_lignes_devis(lignes) -> list:
     Les lignes venues de la bibliothèque gardent leur découpage fourniture / MO
     (pour la bascule « fourniture seule »), tant que leur PU n'est pas modifié."""
     st.session_state.setdefault("nd_gid", "0")
+    gid = st.session_state["nd_gid"]
     colonnes = {"_id": "object", "Section": "string", "Désignation": "string",
                 "Unité": "string", "Quantité": "float", "PU HT (€)": "float", "Total HT (€)": "float"}
-    if lignes:
-        df = pd.DataFrame([{"_id": lg.get("_id"), "Section": _texte(lg.get("groupe")),
-                            "Désignation": _texte(lg.get("designation")),
-                            "Unité": _texte(lg.get("unite")) or "u",
-                            "Quantité": _num(lg.get("quantite")),
-                            "PU HT (€)": _num(lg.get("prix_unitaire")),
-                            "Total HT (€)": _num(lg.get("quantite")) * _num(lg.get("prix_unitaire"))}
-                           for lg in lignes])
-    else:
-        df = pd.DataFrame({c: pd.Series(dtype=t) for c, t in colonnes.items()})
+    # La grille « source » n'est construite qu'UNE fois par génération (nd_gid) et
+    # mémorisée. Si on la reconstruisait à chaque frappe, st.data_editor recalerait
+    # ses modifications sur une base qui a changé : la cellule tout juste saisie
+    # « s'effaçait » et il fallait la retaper. Elle reste donc stable tant qu'aucune
+    # action volontaire (ajout / suppression / bascule) ne régénère la grille.
+    if st.session_state.get("nd_grille_src_gid") != gid:
+        if lignes:
+            df = pd.DataFrame([{"_id": lg.get("_id"), "Section": _texte(lg.get("groupe")),
+                                "Désignation": _texte(lg.get("designation")),
+                                "Unité": _texte(lg.get("unite")) or "u",
+                                "Quantité": _num(lg.get("quantite")),
+                                "PU HT (€)": _num(lg.get("prix_unitaire")),
+                                "Total HT (€)": _num(lg.get("quantite")) * _num(lg.get("prix_unitaire"))}
+                               for lg in lignes])
+        else:
+            df = pd.DataFrame({c: pd.Series(dtype=t) for c, t in colonnes.items()})
+        # Colonnes texte en type « string » pandas : une cellule ajoutée et laissée
+        # vide s'affiche vide (et non « None ») tant que la grille reste figée.
+        df = df.astype({"Section": "string", "Désignation": "string", "Unité": "string"})
+        st.session_state["nd_grille_src"] = df
+        st.session_state["nd_grille_src_gid"] = gid
+    df = st.session_state["nd_grille_src"]
     edited = st.data_editor(
         df, num_rows="dynamic", use_container_width=True,
-        key=f"nd_grille_{st.session_state['nd_gid']}",
+        key=f"nd_grille_{gid}",
         column_order=["Section", "Désignation", "Unité", "Quantité", "PU HT (€)", "Total HT (€)"],
         column_config={
             "Section": st.column_config.TextColumn("Section", help="Regroupe des lignes (facultatif)"),
