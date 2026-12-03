@@ -12,6 +12,7 @@ import smtplib
 import ssl
 import tempfile
 from email.message import EmailMessage
+from html.parser import HTMLParser
 from collections import OrderedDict
 from datetime import date, datetime, timedelta
 from io import BytesIO
@@ -19,6 +20,11 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+try:
+    from streamlit_quill import st_quill
+    _QUILL_OK = True
+except Exception:   # module optionnel : repli sur l'éditeur par clic si indisponible
+    _QUILL_OK = False
 from fpdf import FPDF
 from sqlalchemy import create_engine, inspect, text
 
@@ -781,7 +787,7 @@ def _cellule_option(texte, taille=9):
 
 
 def _markers_to_html(texte) -> str:
-    """Texte balisé -> HTML simple (<strong>/<u>) pour l'aperçu de mise en forme."""
+    """Texte balisé -> HTML simple (<strong>/<u>) : aperçu et pré-chargement de l'éditeur."""
     import html as _html
     morceaux = []
     for t, g, u in _runs_mise_en_forme(texte):
@@ -794,6 +800,54 @@ def _markers_to_html(texte) -> str:
             frag = f"<u>{frag}</u>"
         morceaux.append(frag)
     return "".join(morceaux)
+
+
+def _segments_to_markers(segments) -> str:
+    """Segments (texte, gras, souligné) -> texte balisé **gras** / --souligné--."""
+    out = []
+    for t, g, u in segments:
+        if not t:
+            continue
+        ouv = ("**" if g else "") + ("--" if u else "")
+        fer = ("--" if u else "") + ("**" if g else "")
+        out.append(ouv + t + fer)
+    return "".join(out)
+
+
+class _HTMLversMarqueurs(HTMLParser):
+    """Convertit le HTML de l'éditeur riche (Quill) en texte balisé **/--."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.gras = self.souligne = 0
+        self.segments = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("b", "strong"):
+            self.gras += 1
+        elif tag in ("u", "ins"):
+            self.souligne += 1
+        elif tag == "br":
+            self.segments.append((" ", False, False))
+
+    def handle_endtag(self, tag):
+        if tag in ("b", "strong"):
+            self.gras = max(0, self.gras - 1)
+        elif tag in ("u", "ins"):
+            self.souligne = max(0, self.souligne - 1)
+        elif tag == "p":
+            self.segments.append((" ", False, False))
+
+    def handle_data(self, data):
+        if data:
+            self.segments.append((data.replace("\xa0", " "),
+                                  self.gras > 0, self.souligne > 0))
+
+
+def _html_to_markers(html_str) -> str:
+    """HTML de l'éditeur riche -> désignation balisée **gras** / --souligné--."""
+    p = _HTMLversMarqueurs()
+    p.feed(html_str or "")
+    return _segments_to_markers(p.segments).strip()
 
 
 def generer_excel_devis(entreprise, infos, lignes, totaux) -> bytes:
@@ -3120,13 +3174,51 @@ def _mots_vers_balise(plain, mots, gras_idx, soul_idx):
     return "".join(res)
 
 
+def _editeur_clic_ligne(cid, courant, prefixe):
+    """Repli (si l'éditeur riche est indisponible) : on clique les mots à mettre en
+    gras / souligné. Retourne (cid, nouveau_texte) si changement, sinon None."""
+    plain, carte = _carte_format(courant)
+    mots = list(re.finditer(r"\S+", plain))
+    if not mots:
+        st.caption("Cette ligne n'a pas de texte à mettre en forme.")
+        return None
+    opts = list(range(len(mots)))
+
+    def _lib_mot(i):
+        return mots[i].group()
+
+    def _etat(i, k):
+        d = mots[i].start()
+        return carte[d][k] if d < len(carte) else False
+
+    gras_def = [i for i in opts if _etat(i, 0)]
+    soul_def = [i for i in opts if _etat(i, 1)]
+    st.caption("Clique les mots à mettre en **gras** et/ou à souligner : la ligne se met à jour "
+               "toute seule, et le rendu part sur le PDF et l'export Excel.")
+    emp = hashlib.md5(f"{cid}|{courant}".encode("utf-8")).hexdigest()[:8]
+    choix = st.pills if hasattr(st, "pills") else None
+    if choix is not None:
+        gras = choix("Mots en gras", opts, selection_mode="multi", default=gras_def,
+                     format_func=_lib_mot, key=f"{prefixe}_fmt_g_{emp}")
+        soul = choix("Mots soulignés", opts, selection_mode="multi", default=soul_def,
+                     format_func=_lib_mot, key=f"{prefixe}_fmt_u_{emp}")
+    else:
+        gras = st.multiselect("Mots en gras", opts, default=gras_def,
+                              format_func=_lib_mot, key=f"{prefixe}_fmt_g_{emp}")
+        soul = st.multiselect("Mots soulignés", opts, default=soul_def,
+                              format_func=_lib_mot, key=f"{prefixe}_fmt_u_{emp}")
+    nouveau = _mots_vers_balise(plain, mots, set(gras or []), set(soul or []))
+    st.markdown("Aperçu : " + (_markers_to_html(nouveau) or "—"), unsafe_allow_html=True)
+    return (cid, nouveau) if nouveau != courant else None
+
+
 def editeur_mise_en_forme_ligne(designations, prefixe):
-    """Mise en forme d'UNE désignation sans rien taper : on choisit la ligne, puis on
-    clique les mots à mettre en gras et/ou soulignés (aperçu en direct). Rendu identique
-    sur le PDF et l'Excel. 100 % Streamlit — aucun module externe à installer.
-    `designations` : liste de (identifiant, texte_balisé). Retourne (identifiant,
-    nouveau_texte_balisé) dès que la mise en forme change, sinon None."""
-    with st.expander("✍️ Mettre des mots en gras / souligné (en un clic)"):
+    """Mise en forme d'UNE désignation. Si l'éditeur riche (streamlit-quill) est
+    disponible : vraie fenêtre d'écriture où l'on sélectionne du texte puis clique
+    Gras / Souligné. Sinon : repli par clic sur les mots. Rendu identique sur le PDF
+    et l'Excel. `designations` : liste de (identifiant, texte_balisé). Retourne
+    (identifiant, nouveau_texte_balisé) dès que la mise en forme change, sinon None."""
+    with st.expander("✍️ Mettre en forme une désignation (gras / souligné)"):
         candidates = [(i, t) for i, t in designations if _texte(t)]
         if not candidates:
             st.caption("Ajoute d'abord une ligne avec une désignation.")
@@ -3135,40 +3227,19 @@ def editeur_mise_en_forme_ligne(designations, prefixe):
         cid = st.selectbox("Quelle ligne mettre en forme ?", [i for i, _ in candidates],
                            format_func=lambda i: libelles.get(i, str(i)), key=f"{prefixe}_fmt_sel")
         courant = _texte(dict(candidates).get(cid, ""))
-        plain, carte = _carte_format(courant)
-        mots = list(re.finditer(r"\S+", plain))
-        if not mots:
-            st.caption("Cette ligne n'a pas de texte à mettre en forme.")
-            return None
-        opts = list(range(len(mots)))
-
-        def _lib_mot(i):
-            return mots[i].group()
-
-        def _etat(i, k):
-            d = mots[i].start()
-            return carte[d][k] if d < len(carte) else False
-
-        gras_def = [i for i in opts if _etat(i, 0)]
-        soul_def = [i for i in opts if _etat(i, 1)]
-        st.caption("Clique les mots à mettre en **gras** et/ou à souligner : la ligne se met à jour "
-                   "toute seule, et le rendu part sur le PDF et l'export Excel.")
+        if not _QUILL_OK:
+            return _editeur_clic_ligne(cid, courant, prefixe)
+        st.caption("Écris ou modifie le texte dans la fenêtre, sélectionne des mots à la souris, "
+                   "puis clique **B** (gras) ou **U** (souligné). La ligne se met à jour toute seule ; "
+                   "le rendu part sur le PDF et l'export Excel.")
         emp = hashlib.md5(f"{cid}|{courant}".encode("utf-8")).hexdigest()[:8]
-        choix = st.pills if hasattr(st, "pills") else None
-        if choix is not None:
-            gras = choix("Mots en gras", opts, selection_mode="multi", default=gras_def,
-                         format_func=_lib_mot, key=f"{prefixe}_fmt_g_{emp}")
-            soul = choix("Mots soulignés", opts, selection_mode="multi", default=soul_def,
-                         format_func=_lib_mot, key=f"{prefixe}_fmt_u_{emp}")
-        else:   # repli universel si st.pills absent
-            gras = st.multiselect("Mots en gras", opts, default=gras_def,
-                                  format_func=_lib_mot, key=f"{prefixe}_fmt_g_{emp}")
-            soul = st.multiselect("Mots soulignés", opts, default=soul_def,
-                                  format_func=_lib_mot, key=f"{prefixe}_fmt_u_{emp}")
-        nouveau = _mots_vers_balise(plain, mots, set(gras or []), set(soul or []))
-        st.markdown("Aperçu : " + (_markers_to_html(nouveau) or "—"), unsafe_allow_html=True)
-        if nouveau != courant:
-            return cid, nouveau
+        html = st_quill(value=_markers_to_html(courant), html=True,
+                        toolbar=[["bold", "underline"]], key=f"{prefixe}_fmt_quill_{emp}")
+        if html is not None:
+            nouveau = _html_to_markers(html)
+            st.markdown("Aperçu : " + (_markers_to_html(nouveau) or "—"), unsafe_allow_html=True)
+            if nouveau != courant:
+                return cid, nouveau
     return None
 
 
