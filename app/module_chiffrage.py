@@ -11,6 +11,7 @@ import smtplib
 import ssl
 import tempfile
 from email.message import EmailMessage
+from html.parser import HTMLParser
 from collections import OrderedDict
 from datetime import date, datetime, timedelta
 from io import BytesIO
@@ -18,6 +19,11 @@ from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+try:
+    from streamlit_quill import st_quill
+    _QUILL_OK = True
+except Exception:   # composant optionnel : l'appli reste utilisable sans lui
+    _QUILL_OK = False
 from fpdf import FPDF
 from sqlalchemy import create_engine, inspect, text
 
@@ -764,6 +770,70 @@ def _cellule_designation(texte, taille=9):
     blocs = [TextBlock(InlineFont(b=g, u="single" if u else None, sz=taille), t)
              for t, g, u in segments if t]
     return CellRichText(blocs)
+
+
+def _segments_to_markers(segments) -> str:
+    """Segments (texte, gras, souligné) -> texte balisé **gras** / --souligné--."""
+    out = []
+    for t, g, u in segments:
+        if not t:
+            continue
+        ouv = ("**" if g else "") + ("--" if u else "")
+        fer = ("--" if u else "") + ("**" if g else "")
+        out.append(ouv + t + fer)
+    return "".join(out)
+
+
+def _markers_to_html(texte) -> str:
+    """Texte balisé -> HTML simple (<strong>/<u>) pour pré-charger l'éditeur riche."""
+    import html as _html
+    morceaux = []
+    for t, g, u in _runs_mise_en_forme(texte):
+        if not t:
+            continue
+        frag = _html.escape(t)
+        if g:
+            frag = f"<strong>{frag}</strong>"
+        if u:
+            frag = f"<u>{frag}</u>"
+        morceaux.append(frag)
+    return "".join(morceaux)
+
+
+class _HTMLversMarqueurs(HTMLParser):
+    """Convertit le HTML de l'éditeur riche (Quill) en texte balisé **/--."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.gras = self.souligne = 0
+        self.segments = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("b", "strong"):
+            self.gras += 1
+        elif tag in ("u", "ins"):
+            self.souligne += 1
+        elif tag == "br":
+            self.segments.append((" ", False, False))
+
+    def handle_endtag(self, tag):
+        if tag in ("b", "strong"):
+            self.gras = max(0, self.gras - 1)
+        elif tag in ("u", "ins"):
+            self.souligne = max(0, self.souligne - 1)
+        elif tag == "p":
+            self.segments.append((" ", False, False))
+
+    def handle_data(self, data):
+        if data:
+            self.segments.append((data.replace("\xa0", " "),
+                                  self.gras > 0, self.souligne > 0))
+
+
+def _html_to_markers(html_str) -> str:
+    """HTML de l'éditeur riche -> désignation balisée **gras** / --souligné--."""
+    p = _HTMLversMarqueurs()
+    p.feed(html_str or "")
+    return _segments_to_markers(p.segments).strip()
 
 
 def generer_excel_devis(entreprise, infos, lignes, totaux) -> bytes:
@@ -2499,6 +2569,15 @@ def dialog_modifier_devis(numero, taux_horaire):
                 _figer_edition(etat, pd.concat([edite, pd.DataFrame([nouvelle])], ignore_index=True))
                 st.rerun(scope="fragment")
 
+    maj = editeur_mise_en_forme_ligne(
+        [(i, edite.iloc[i]["designation"]) for i in range(len(edite))], "ed")
+    if maj:
+        idx, desig = maj
+        if 0 <= idx < len(edite):
+            edite.iloc[idx, edite.columns.get_loc("designation")] = desig
+            _figer_edition(etat, edite)
+            st.rerun(scope="fragment")
+
     # ---- Validation + recalcul en direct ----
     lignes, erreurs = lignes_depuis_editeur(edite)
     forfait_actif = bool(st.session_state.get("ed_forfait"))
@@ -2666,7 +2745,7 @@ def postes_frequents(biblio, devis, favoris, n=NB_POSTES_FREQUENTS) -> list:
 
 TAUX_HORAIRE_DEFAUT = 45.0
 _CLES_NON_CONSERVEES = ("nd_fav_", "nd_x_", "nd_pdf", "nd_excel", "nd_recherche",
-                        "nd_favoris_sel", "nd_grille_")
+                        "nd_favoris_sel", "nd_grille_", "nd_fmt_")
 
 
 def _conserver_saisie():
@@ -2679,7 +2758,11 @@ def _conserver_saisie():
         if "_pick_" in c:
             continue
         if c.startswith(("nd_", "f_")) and not c.startswith(_CLES_NON_CONSERVEES):
-            st.session_state[cle] = st.session_state[cle]
+            try:
+                st.session_state[cle] = st.session_state[cle]
+            except Exception:
+                # Boutons / composants qui refusent la réécriture : rien à reconduire.
+                pass
 
 
 def _reinitialiser_devis(message=None):
@@ -2858,6 +2941,37 @@ def grille_lignes_devis(lignes) -> list:
     return nouvelles
 
 
+def editeur_mise_en_forme_ligne(designations, prefixe):
+    """Éditeur de texte riche (sélection souris + Gras/Souligné) pour mettre en forme
+    UNE désignation. `designations` : liste de (identifiant, texte_balisé). Retourne
+    (identifiant, nouveau_texte_balisé) dès que la mise en forme change, sinon None.
+    La clé du composant intègre le texte courant : si la désignation est modifiée
+    ailleurs (tableau), l'éditeur se recharge et n'écrase pas cette modification.
+    Si le composant d'édition riche n'est pas disponible, affiche juste un rappel."""
+    with st.expander("✍️ Mettre un mot en gras / souligné (à la souris)"):
+        if not _QUILL_OK:
+            st.caption("Astuce : entoure le texte de **…** pour le gras et de --…-- pour le souligné.")
+            return None
+        candidates = [(i, t) for i, t in designations if _texte(t)]
+        if not candidates:
+            st.caption("Ajoute d'abord une ligne avec une désignation.")
+            return None
+        libelles = {i: (_texte(t)[:60] or "(vide)") for i, t in candidates}
+        cid = st.selectbox("Quelle ligne mettre en forme ?", [i for i, _ in candidates],
+                           format_func=lambda i: libelles.get(i, str(i)), key=f"{prefixe}_fmt_sel")
+        courant = _texte(dict(candidates).get(cid, ""))
+        st.caption("Sélectionne du texte à la souris, puis clique **G** (gras) ou **U** (souligné) : "
+                   "la ligne se met à jour toute seule. Le rendu part sur le PDF et sur l'export Excel.")
+        empreinte = hashlib.md5(f"{cid}|{courant}".encode("utf-8")).hexdigest()[:8]
+        html = st_quill(value=_markers_to_html(courant), html=True,
+                        toolbar=[["bold", "underline"]], key=f"{prefixe}_fmt_quill_{empreinte}")
+        if html is not None:
+            nouveau = _html_to_markers(html)
+            if nouveau != courant:
+                return cid, nouveau
+    return None
+
+
 def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
     lignes = st.session_state.devis_lignes
     for lg in lignes:
@@ -2974,6 +3088,16 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
                for n, lg in enumerate(lignes, start=1) if not _texte(lg.get("designation"))]
     for e in erreurs:
         st.warning(e)
+
+    maj = editeur_mise_en_forme_ligne([(lg.get("_id"), lg.get("designation")) for lg in lignes], "nd")
+    if maj:
+        cid, desig = maj
+        for lg in lignes:
+            if lg.get("_id") == cid:
+                lg["designation"] = desig
+        st.session_state.devis_lignes = lignes
+        _bump_grille()
+        st.rerun()
 
     with st.expander("⚙️ Options : TVA, marge, remise, main-d'œuvre, présentation"):
         o1, o2, o3, o4 = st.columns(4)
