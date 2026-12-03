@@ -1155,6 +1155,7 @@ MISE_EN_FORME_DEFAUT = {
     "logo_afficher": True, "logo_position": "gauche",
     "section_validite": True, "section_accord": True, "section_options": False,
     "section_paiement": True, "section_mentions": True,
+    "afficher_ttc": True,
     "tva_defaut": 10.0, "devise": "EUR",
 }
 
@@ -1239,7 +1240,7 @@ def normaliser_mise_en_forme(*couches) -> dict:
     mef["couleur_accent"] = _hexa(mef["couleur_accent"])
     tva = _num(mef["tva_defaut"], d["tva_defaut"])
     mef["tva_defaut"] = tva if tva in TVA_AUTORISEES else d["tva_defaut"]
-    for k in ["logo_afficher", *SECTIONS_DEVIS]:
+    for k in ["logo_afficher", "afficher_ttc", *SECTIONS_DEVIS]:
         v = mef[k]
         mef[k] = v.strip().lower() in ("1", "true", "oui") if isinstance(v, str) else bool(v)
     return mef
@@ -1768,6 +1769,8 @@ def _bloc_final(pdf, infos, totaux):
     mef, ent = pdf.mef, pdf.ent
     x, x_tot, l_tot, l_val = pdf.l_margin, pdf.l_margin + 95, 85.0, 34.0
     t = totaux
+    # Devis « HT seul » : l'utilisateur a décoché l'affichage du TTC (jamais sur facture).
+    devis_ht = pdf.document != "facture" and not mef.get("afficher_ttc", True)
     marge, remise = _num(t.get("marge_pct")), _num(t.get("remise_montant"))
     lignes_tot = []
     if marge or remise:
@@ -1779,8 +1782,9 @@ def _bloc_final(pdf, infos, totaux):
         lib = ("Remise" if t.get("remise_type") == "€"
                else f"Remise ({_num(t.get('remise_valeur')):g} %)")
         lignes_tot.append((lib, -remise, ""))
-    lignes_tot.append(("Total HT", t["total_ht"], "B"))
-    lignes_tot.append((f"TVA {_num(t.get('tva_pct')):g} %", t["montant_tva"], ""))
+    if not devis_ht:
+        lignes_tot.append(("Total HT", t["total_ht"], "B"))
+        lignes_tot.append((f"TVA {_num(t.get('tva_pct')):g} %", t["montant_tva"], ""))
 
     if pdf.document == "facture":
         lignes_tot.append(("Total TTC", t["total_ttc"], "B"))
@@ -1794,18 +1798,20 @@ def _bloc_final(pdf, infos, totaux):
         note, acompte = infos.get("echeance") and f"À régler avant le {infos['echeance']}", 0.0
         section_accord = False
     else:
-        boite_label, boite_montant, note = "TOTAL TTC", t["total_ttc"], ""
+        boite_label = "TOTAL HT" if devis_ht else "TOTAL TTC"
+        boite_montant, note = (t["total_ht"] if devis_ht else t["total_ttc"]), ""
         pct = _num(ent.get("acompte_pct")) if mef["section_paiement"] else 0.0
-        acompte = t["total_ttc"] * pct / 100 if 0 < pct <= 100 else 0.0
+        acompte = boite_montant * pct / 100 if 0 < pct <= 100 else 0.0
         section_accord = mef["section_accord"]
     remarques = infos.get("mentions")
     legales = _mentions_legales(pdf)
     # Options chiffrées (devis) : 2 totaux « avec options » sous le TTC.
     opt_ht = _num(t.get("options_ht")) if pdf.document != "facture" else 0.0
 
+    n_opt = (1 if devis_ht else 2) if opt_ht else 0
     # tout le bloc doit tenir sur la page, sinon on passe à la suivante
     h_tot = H_LIGNE_TOTAL * len(lignes_tot) + 10.5 + (6.5 if (acompte or note) else 0) \
-        + (2 * H_LIGNE_TOTAL + 2 if opt_ht else 0)
+        + (n_opt * H_LIGNE_TOTAL + 2 if opt_ht else 0)
     h_rem = 5 + 4 * _nb_lignes(pdf, remarques, 88, 8.5) if remarques else 0
     h_gauche = (h_rem + 3 if remarques else 0) + (H_ACCORD if section_accord else 0)
     h_leg = 5 + 3.4 * sum(_nb_lignes(pdf, m, LARGEUR_UTILE, 7) for m in legales) if legales else 0
@@ -1837,8 +1843,10 @@ def _bloc_final(pdf, infos, totaux):
     y += 9
     if opt_ht:
         y += 2
-        for lib, val in (("Total HT avec options", t.get("total_ht_avec_options")),
-                         ("Total TTC avec options", t.get("total_ttc_avec_options"))):
+        paires = [("Total HT avec options", t.get("total_ht_avec_options"))]
+        if not devis_ht:
+            paires.append(("Total TTC avec options", t.get("total_ttc_avec_options")))
+        for lib, val in paires:
             pdf.set_xy(x_tot, y)
             pdf.police("B", 9.5)
             pdf.cell(l_tot - l_val, H_LIGNE_TOTAL, _txt(lib), align="R")
@@ -2461,6 +2469,10 @@ def panneau_mise_en_forme(base: dict, cle: str) -> dict:
 
     st.markdown("**Sections incluses**")
     sections = {k: st.checkbox(lib, base[k], key=f"{cle}_{k}") for k, lib in SECTIONS_DEVIS.items()}
+    afficher_ttc = st.toggle(
+        "Afficher le Total TTC sur le devis", base["afficher_ttc"], key=f"{cle}_ttc",
+        help="Décoché : le devis s'affiche en HT (sans TVA ni TTC) et le total mis en avant "
+             "devient le Total HT. N'affecte pas les factures.")
 
     c5, c6 = st.columns(2)
     tva = c5.selectbox("Taux de TVA par défaut", TVA_AUTORISEES,
@@ -2470,6 +2482,7 @@ def panneau_mise_en_forme(base: dict, cle: str) -> dict:
                           key=f"{cle}_devise")
     return normaliser_mise_en_forme({"modele": modele, "couleur_accent": couleur,
                                      "logo_afficher": logo, "logo_position": position,
+                                     "afficher_ttc": afficher_ttc,
                                      "tva_defaut": tva, "devise": devise, **sections})
 
 
