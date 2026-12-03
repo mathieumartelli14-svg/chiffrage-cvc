@@ -3175,27 +3175,37 @@ def _mots_vers_balise(plain, mots, gras_idx, soul_idx):
 
 
 def _editeur_clic_ligne(cid, courant, prefixe):
-    """Repli (si l'éditeur riche est indisponible) : on clique les mots à mettre en
-    gras / souligné. Retourne (cid, nouveau_texte) si changement, sinon None."""
+    """Fenêtre d'écriture fiable (sans module externe) : on tape / modifie le texte dans
+    une vraie zone de saisie, puis on coche les mots à mettre en gras / souligné. Rendu
+    identique sur le PDF et l'Excel. Retourne (cid, nouveau_texte) si changement, sinon None."""
     plain, carte = _carte_format(courant)
-    mots = list(re.finditer(r"\S+", plain))
+    emp = hashlib.md5(f"{cid}|{courant}".encode("utf-8")).hexdigest()[:8]
+    st.caption("Écris ou modifie le texte dans la fenêtre blanche, puis coche les mots à "
+               "mettre en **gras** et/ou à souligner. La ligne se met à jour toute seule, "
+               "et le rendu part sur le PDF et l'export Excel.")
+    cle_txt = f"{prefixe}_fmt_txt_{emp}"
+    if cle_txt not in st.session_state:
+        st.session_state[cle_txt] = plain
+    txt = st.text_area("Texte de la ligne", key=cle_txt, height=90)
+    mots = list(re.finditer(r"\S+", txt or ""))
     if not mots:
-        st.caption("Cette ligne n'a pas de texte à mettre en forme.")
-        return None
+        st.caption("Écris au moins un mot pour pouvoir le mettre en forme.")
+        return (cid, txt) if (txt or "") != plain else None
     opts = list(range(len(mots)))
 
     def _lib_mot(i):
         return mots[i].group()
 
-    def _etat(i, k):
-        d = mots[i].start()
-        return carte[d][k] if d < len(carte) else False
-
-    gras_def = [i for i in opts if _etat(i, 0)]
-    soul_def = [i for i in opts if _etat(i, 1)]
-    st.caption("Clique les mots à mettre en **gras** et/ou à souligner : la ligne se met à jour "
-               "toute seule, et le rendu part sur le PDF et l'export Excel.")
-    emp = hashlib.md5(f"{cid}|{courant}".encode("utf-8")).hexdigest()[:8]
+    # Valeurs par défaut (gras / souligné) reprises du texte d'origine, tant qu'il est inchangé.
+    gras_def, soul_def = [], []
+    if (txt or "") == plain:
+        for i, m in enumerate(mots):
+            d = m.start()
+            if d < len(carte):
+                if carte[d][0]:
+                    gras_def.append(i)
+                if carte[d][1]:
+                    soul_def.append(i)
     choix = st.pills if hasattr(st, "pills") else None
     if choix is not None:
         gras = choix("Mots en gras", opts, selection_mode="multi", default=gras_def,
@@ -3207,16 +3217,16 @@ def _editeur_clic_ligne(cid, courant, prefixe):
                               format_func=_lib_mot, key=f"{prefixe}_fmt_g_{emp}")
         soul = st.multiselect("Mots soulignés", opts, default=soul_def,
                               format_func=_lib_mot, key=f"{prefixe}_fmt_u_{emp}")
-    nouveau = _mots_vers_balise(plain, mots, set(gras or []), set(soul or []))
+    nouveau = _mots_vers_balise(txt, mots, set(gras or []), set(soul or []))
     st.markdown("Aperçu : " + (_markers_to_html(nouveau) or "—"), unsafe_allow_html=True)
     return (cid, nouveau) if nouveau != courant else None
 
 
 def editeur_mise_en_forme_ligne(designations, prefixe):
-    """Mise en forme d'UNE désignation. Si l'éditeur riche (streamlit-quill) est
-    disponible : vraie fenêtre d'écriture où l'on sélectionne du texte puis clique
-    Gras / Souligné. Sinon : repli par clic sur les mots. Rendu identique sur le PDF
-    et l'Excel. `designations` : liste de (identifiant, texte_balisé). Retourne
+    """Mise en forme d'UNE désignation : vraie fenêtre d'écriture (zone de saisie) où
+    l'on tape / modifie le texte, puis on coche les mots à mettre en gras / souligné.
+    Fiable partout (aucun module externe). Rendu identique sur le PDF et l'Excel.
+    `designations` : liste de (identifiant, texte_balisé). Retourne
     (identifiant, nouveau_texte_balisé) dès que la mise en forme change, sinon None."""
     with st.expander("✍️ Mettre en forme une désignation (gras / souligné)"):
         candidates = [(i, t) for i, t in designations if _texte(t)]
@@ -3227,20 +3237,7 @@ def editeur_mise_en_forme_ligne(designations, prefixe):
         cid = st.selectbox("Quelle ligne mettre en forme ?", [i for i, _ in candidates],
                            format_func=lambda i: libelles.get(i, str(i)), key=f"{prefixe}_fmt_sel")
         courant = _texte(dict(candidates).get(cid, ""))
-        if not _QUILL_OK:
-            return _editeur_clic_ligne(cid, courant, prefixe)
-        st.caption("Écris ou modifie le texte dans la fenêtre, sélectionne des mots à la souris, "
-                   "puis clique **B** (gras) ou **U** (souligné). La ligne se met à jour toute seule ; "
-                   "le rendu part sur le PDF et l'export Excel.")
-        emp = hashlib.md5(f"{cid}|{courant}".encode("utf-8")).hexdigest()[:8]
-        html = st_quill(value=_markers_to_html(courant), html=True,
-                        toolbar=[["bold", "underline"]], key=f"{prefixe}_fmt_quill_{emp}")
-        if html is not None:
-            nouveau = _html_to_markers(html)
-            st.markdown("Aperçu : " + (_markers_to_html(nouveau) or "—"), unsafe_allow_html=True)
-            if nouveau != courant:
-                return cid, nouveau
-    return None
+        return _editeur_clic_ligne(cid, courant, prefixe)
 
 
 def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
