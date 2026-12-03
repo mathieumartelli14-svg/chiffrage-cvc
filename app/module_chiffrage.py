@@ -1390,7 +1390,8 @@ def _ligne_tableau(pdf, lg, zebre):
     l_desig = COLONNES_PDF[0][1]
     pdf.police("", 9)
     designation = _txt(_texte(lg.get("designation")))
-    n = max(1, len(pdf.multi_cell(l_desig, inter, designation, dry_run=True, output="LINES")))
+    n = max(1, len(pdf.multi_cell(l_desig, inter, designation, dry_run=True, output="LINES",
+                                  markdown=True)))
     h = n * inter + st_["marge_ligne"]
     if pdf.will_page_break(h):
         _saut_de_page_tableau(pdf)
@@ -1400,7 +1401,7 @@ def _ligne_tableau(pdf, lg, zebre):
         pdf.set_fill_color(*st_["zebre"])
         pdf.rect(x, y, LARGEUR_UTILE, h, "F")
     pdf.set_xy(x, y + st_["marge_ligne"] / 2)
-    pdf.multi_cell(l_desig, inter, designation, align="L")
+    pdf.multi_cell(l_desig, inter, designation, align="L", markdown=True)
     pdf.set_xy(x + l_desig, y + st_["marge_ligne"] / 2)
     valeurs = (_txt(_texte(lg.get("unite"))), _qte(lg.get("quantite")),
                "" if pdf.forfait else pdf.euro(lg.get("prix_unitaire")),
@@ -1783,7 +1784,8 @@ def _table_tableur(pdf, lignes):
     for rang, lg in enumerate(lignes):
         pdf.police("", 9)
         desig = _txt(_texte(lg.get("designation")))
-        n = max(1, len(pdf.multi_cell(wdes - 2, 4.4, desig, dry_run=True, output="LINES")))
+        n = max(1, len(pdf.multi_cell(wdes - 2, 4.4, desig, dry_run=True, output="LINES",
+                                      markdown=True)))
         h = n * 4.4 + 3
         if pdf.will_page_break(h):
             pdf.add_page()
@@ -1801,7 +1803,7 @@ def _table_tableur(pdf, lignes):
             pdf.line(xx, y0, xx, y0 + h)
         pdf.set_draw_color(0, 0, 0)
         pdf.set_xy(x0 + 1, y0 + 1.5)
-        pdf.multi_cell(wdes - 2, 4.4, desig, align="L")
+        pdf.multi_cell(wdes - 2, 4.4, desig, align="L", markdown=True)
         valeurs = (_qte(lg.get("quantite")), _texte(lg.get("unite")),
                    "" if pdf.forfait else pdf.euro(lg.get("prix_unitaire")),
                    "" if pdf.forfait else pdf.euro(montant_ligne(lg)))
@@ -2416,6 +2418,7 @@ def dialog_modifier_devis(numero, taux_horaire):
     st.markdown("**Lignes du devis**")
     st.caption("« + » sous le tableau = ligne vide · cocher une ligne puis 🗑️ = suppression · "
                "pour réordonner, change « Ordre » puis « Appliquer l'ordre ».")
+    st.caption("✏️ Dans une désignation : **…** pour le gras, --…-- pour le souligné (rendu sur le PDF).")
     edite = st.data_editor(
         etat["df"], num_rows="dynamic", use_container_width=True,
         column_order=["ordre", "groupe", "designation", "unite", "quantite", "prix_unitaire"],
@@ -2925,6 +2928,8 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
     st.caption("Édite directement dans le tableau, comme dans Excel : clique une case et modifie-la, "
                "ajoute une ligne avec le + en bas, supprime en cochant une ligne puis « 🗑 ». "
                "Le total de chaque ligne et les totaux se recalculent tout seuls.")
+    st.caption("✏️ Mise en forme d'une désignation sur le PDF : entoure le texte de **…** pour le "
+               "**gras**, de --…-- pour le souligné. Ex. : `Pose **comprise** --option--`.")
     if not lignes:
         st.info("Aucune ligne : cherche un ouvrage, clique un poste fréquent, ou ajoute directement "
                 "une ligne dans le tableau ci-dessous.")
