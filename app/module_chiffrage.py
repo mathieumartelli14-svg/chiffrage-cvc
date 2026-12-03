@@ -53,7 +53,7 @@ TYPES_FACTURE = {"totale": "Facture totale", "acompte": "Facture d'acompte",
 COMPLEMENT_COLS = ["numero", "remise_type", "remise_valeur", "mentions", "date_modif",
                    "mise_en_forme", "options_variantes"]
 # Colonnes de l'éditeur de lignes (les 3 dernières sont conservées mais masquées)
-COLS_EDITION = ["ordre", "groupe", "designation", "unite", "quantite", "prix_unitaire",
+COLS_EDITION = ["ordre", "option", "groupe", "designation", "unite", "quantite", "prix_unitaire",
                 "prix_fourniture", "mo_unit", "mo_active"]
 ENTREPRISE_CHAMPS = [
     "raison_sociale", "forme_juridique", "adresse", "siret", "tva_intra",
@@ -519,6 +519,8 @@ def montants_facture(rec) -> dict:
         lignes = json.loads(rec["lignes_json"]) if not _vide(rec.get("lignes_json")) else []
     except (ValueError, TypeError):
         lignes = []
+    # Sur une facture, tout est facturé : les options du devis redeviennent des lignes normales.
+    lignes = [{**l, "option": False} for l in lignes]
     t = calculer_totaux(lignes, rec.get("marge_pct"), rec.get("tva_pct"),
                         rec.get("remise_type"), rec.get("remise_valeur"))
     t["type_facture"] = rec.get("type_facture") or "totale"
@@ -772,6 +774,17 @@ def _cellule_designation(texte, taille=9):
     return CellRichText(blocs)
 
 
+def _cellule_option(texte, taille=9):
+    """Désignation d'option : préfixée d'un carré ☐ à cocher (texte riche conservé)."""
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+    from openpyxl.cell.text import InlineFont
+    prefixe = TextBlock(InlineFont(sz=taille), "☐  ")
+    cell = _cellule_designation(texte, taille)
+    if isinstance(cell, CellRichText):
+        return CellRichText([prefixe, *cell])
+    return CellRichText([prefixe, TextBlock(InlineFont(sz=taille), str(cell))])
+
+
 def _segments_to_markers(segments) -> str:
     """Segments (texte, gras, souligné) -> texte balisé **gras** / --souligné--."""
     out = []
@@ -928,7 +941,10 @@ def generer_excel_devis(entreprise, infos, lignes, totaux) -> bytes:
     r += 1
 
     forfait = bool(infos.get("forfait"))
-    for lg in lignes:
+    lignes = list(lignes or [])
+    base = [l for l in lignes if not _est_option(l)]
+    options = [l for l in lignes if _est_option(l)]
+    for lg in base:
         sc(f"A{r}", _cellule_designation(lg.get("designation") or ""),
            font=Font(size=9), border_=border, wrap=True)
         sc(f"B{r}", lg.get("quantite") or 0, font=Font(size=9), align="center", border_=border)
@@ -941,6 +957,21 @@ def generer_excel_devis(entreprise, infos, lignes, totaux) -> bytes:
             d.number_format = '#,##0.00'
             e.number_format = '#,##0.00'
         r += 1
+
+    if options:
+        sc(f"A{r}", "Options en supplément — à cocher si retenues (non comprises dans le total)",
+           font=Font(bold=True, italic=True, size=9, color=NAVY))
+        ws.merge_cells(f"A{r}:E{r}")
+        r += 1
+        for lg in options:
+            sc(f"A{r}", _cellule_option(lg.get("designation") or ""),
+               font=Font(size=9), border_=border, wrap=True)
+            sc(f"B{r}", lg.get("quantite") or 0, font=Font(size=9), align="center", border_=border)
+            sc(f"C{r}", lg.get("unite") or "", font=Font(size=9), align="center", border_=border)
+            d = sc(f"D{r}", lg.get("prix_unitaire") or 0, font=Font(size=9), align="right", border_=border)
+            e = sc(f"E{r}", montant_ligne(lg), font=Font(size=9), align="right", border_=border)
+            d.number_format = e.number_format = '#,##0.00'
+            r += 1
 
     r += 1
 
@@ -962,6 +993,10 @@ def generer_excel_devis(entreprise, infos, lignes, totaux) -> bytes:
     total("Total HT", totaux.get("total_ht", 0), bold=True)
     total(f"TVA ({totaux.get('tva_pct', 0):g} %)", totaux.get("montant_tva", 0))
     total("TOTAL TTC", totaux.get("total_ttc", 0), bold=True, size=12, fill=HEADER_FILL)
+    if totaux.get("options_ht"):
+        r += 1
+        total("Total HT avec options", totaux.get("total_ht_avec_options", 0), bold=True)
+        total("TOTAL TTC avec options", totaux.get("total_ttc_avec_options", 0), bold=True, size=11)
 
     ws.print_area = f"A1:E{r}"
     ws.page_setup.orientation = "portrait"
@@ -1019,26 +1054,43 @@ def montant_ligne(ligne) -> float:
     return _num(ligne.get("quantite")) * _num(ligne.get("prix_unitaire"))
 
 
+def _est_option(lg) -> bool:
+    """Une ligne « option » : chiffrée mais NON comprise dans le total (le client
+    la coche s'il la retient)."""
+    return bool(lg.get("option"))
+
+
 def calculer_totaux(lignes, marge_pct=0, tva_pct=0, remise_type="%", remise_valeur=0,
                     forfait=None) -> dict:
     """Sous-total -> marge -> remise globale (% ou €) -> total HT -> TVA -> TTC.
     Clés compatibles avec generer_pdf_devis. Si `forfait` > 0, le total HT brut est
-    ce montant saisi directement (prix global), sans somme des lignes ni marge."""
+    ce montant saisi directement (prix global), sans somme des lignes ni marge.
+    Les lignes « option » sont exclues du total et chiffrées à part
+    (options_ht, total_*_avec_options)."""
     marge, tva, rv = _num(marge_pct), _num(tva_pct), max(_num(remise_valeur), 0.0)
     remise_type = "€" if remise_type == "€" else "%"
+    lignes = list(lignes or [])
+    base = [l for l in lignes if not _est_option(l)]      # dans le total
+    options = [l for l in lignes if _est_option(l)]       # en supplément, hors total
     forf = _num(forfait, 0.0)
     if forf > 0:
         marge, sous, brut = 0.0, forf, forf   # prix forfaitaire : pas de détail ni de marge
     else:
-        sous = sum(montant_ligne(l) for l in lignes)
+        sous = sum(montant_ligne(l) for l in base)
         brut = sous * (1 + marge / 100)
     remise = min(rv, brut) if remise_type == "€" else brut * min(rv, 100.0) / 100
     total_ht = brut - remise
     montant_tva = total_ht * tva / 100
+    options_ht = sum(montant_ligne(l) for l in options)
+    options_tva = options_ht * tva / 100
     return {"sous_total_ht": sous, "marge_pct": marge, "total_ht_brut": brut,
             "remise_type": remise_type, "remise_valeur": rv, "remise_montant": remise,
             "total_ht": total_ht, "tva_pct": tva, "montant_tva": montant_tva,
-            "total_ttc": total_ht + montant_tva}
+            "total_ttc": total_ht + montant_tva,
+            "options_ht": options_ht, "options_tva": options_tva,
+            "total_ht_avec_options": total_ht + options_ht,
+            "montant_tva_avec_options": montant_tva + options_tva,
+            "total_ttc_avec_options": total_ht + montant_tva + options_ht + options_tva}
 
 
 def total_devis_ttc(rec) -> float:
@@ -1580,6 +1632,59 @@ def _options_variantes(pdf, infos):
         _bloc_texte(pdf, pdf.l_margin + 3, LARGEUR_UTILE - 3, f"- {option}", 8.5, interligne=4.2)
 
 
+def _case_a_cocher(pdf, x, y, cote=3.4):
+    """Petit carré vide imprimé : le client le coche à la main s'il retient l'option."""
+    pdf.set_draw_color(*GRIS_TEXTE)
+    pdf.set_line_width(0.3)
+    pdf.rect(x, y, cote, cote, "D")
+    pdf.set_draw_color(0, 0, 0)
+    pdf.set_line_width(0.2)
+
+
+def _table_options(pdf, options):
+    """Lignes « option » chiffrées, présentées à part : case ☐ à cocher + désignation
+    + prix, sous un bandeau. Non comprises dans le total du devis."""
+    if not options:
+        return
+    pdf.ln(3)
+    if pdf.will_page_break(16):
+        pdf.add_page()
+    pdf.set_x(pdf.l_margin)
+    pdf.police("B", 9.5)
+    y = pdf.get_y()
+    if pdf.style["fond_section"]:
+        pdf.set_fill_color(*_teinte(pdf.accent, 0.85))
+    pdf.set_text_color(*pdf.accent)
+    pdf.cell(LARGEUR_UTILE, 7, _txt("OPTIONS EN SUPPLÉMENT — à cocher si retenues "
+             "(non comprises dans le total)"), fill=pdf.style["fond_section"],
+             new_x="LMARGIN", new_y="NEXT")
+    if not pdf.style["fond_section"]:
+        pdf.filet(y + 7, pdf.accent, 0.3)
+    pdf.set_text_color(0, 0, 0)
+    pdf.ln(1)
+    l_case, l_prix = 8.0, 34.0
+    l_desig = LARGEUR_UTILE - l_case - l_prix
+    inter = 4.6
+    for lg in options:
+        pdf.police("", 9)
+        desig = _txt(_texte(lg.get("designation")))
+        n = max(1, len(pdf.multi_cell(l_desig, inter, desig, dry_run=True, output="LINES",
+                                      markdown=True)))
+        h = n * inter + 2
+        if pdf.will_page_break(h):
+            pdf.add_page()
+            pdf.police("", 9)
+        x, y = pdf.l_margin, pdf.get_y()
+        _case_a_cocher(pdf, x + 1.5, y + 1.2)
+        pdf.set_xy(x + l_case, y)
+        pdf.multi_cell(l_desig, inter, desig, align="L", markdown=True)
+        pdf.set_xy(x + l_case + l_desig, y)
+        pdf.police("B", 9)
+        pdf.cell(l_prix, inter, pdf.euro(montant_ligne(lg)), align="R")
+        pdf.set_xy(x, y + h)
+    pdf.filet(pdf.get_y(), GRIS_FILET, 0.2)
+
+
 def _assurances_qualifs(e) -> list:
     """Lignes assurance décennale / RC pro / qualifications (vides omises)."""
     decennale = ""
@@ -1694,9 +1799,12 @@ def _bloc_final(pdf, infos, totaux):
         section_accord = mef["section_accord"]
     remarques = infos.get("mentions")
     legales = _mentions_legales(pdf)
+    # Options chiffrées (devis) : 2 totaux « avec options » sous le TTC.
+    opt_ht = _num(t.get("options_ht")) if pdf.document != "facture" else 0.0
 
     # tout le bloc doit tenir sur la page, sinon on passe à la suivante
-    h_tot = H_LIGNE_TOTAL * len(lignes_tot) + 10.5 + (6.5 if (acompte or note) else 0)
+    h_tot = H_LIGNE_TOTAL * len(lignes_tot) + 10.5 + (6.5 if (acompte or note) else 0) \
+        + (2 * H_LIGNE_TOTAL + 2 if opt_ht else 0)
     h_rem = 5 + 4 * _nb_lignes(pdf, remarques, 88, 8.5) if remarques else 0
     h_gauche = (h_rem + 3 if remarques else 0) + (H_ACCORD if section_accord else 0)
     h_leg = 5 + 3.4 * sum(_nb_lignes(pdf, m, LARGEUR_UTILE, 7) for m in legales) if legales else 0
@@ -1726,6 +1834,15 @@ def _bloc_final(pdf, infos, totaux):
     pdf.cell(l_val, 9, pdf.euro(boite_montant), align="R")
     pdf.set_text_color(0, 0, 0)
     y += 9
+    if opt_ht:
+        y += 2
+        for lib, val in (("Total HT avec options", t.get("total_ht_avec_options")),
+                         ("Total TTC avec options", t.get("total_ttc_avec_options"))):
+            pdf.set_xy(x_tot, y)
+            pdf.police("B", 9.5)
+            pdf.cell(l_tot - l_val, H_LIGNE_TOTAL, _txt(lib), align="R")
+            pdf.cell(l_val, H_LIGNE_TOTAL, pdf.euro(val), align="R")
+            y += H_LIGNE_TOTAL
     if acompte:
         pdf.set_xy(x_tot, y + 1)
         pdf.police("I", 9)
@@ -1776,11 +1893,19 @@ def generer_pdf_devis(entreprise, infos, lignes, totaux, mise_en_forme=None, doc
     infos = {k: _texte(v) for k, v in (infos or {}).items()}
     pdf = _PDFDevis(ent, infos, mef, document=document)
     pdf.add_page()
+    toutes = lignes or []
+    # Les options ne sont séparées que sur un devis ; sur une facture tout est facturé.
+    if document == "devis":
+        base = [l for l in toutes if not _est_option(l)]        # dans le total
+        options_chiffrees = [l for l in toutes if _est_option(l)]  # en supplément, hors total
+    else:
+        base, options_chiffrees = toutes, []
     if pdf.style["layout"] == "tableau":
         _entete_tableau_bleu(pdf, ent, infos)
         _objet_chantier(pdf, infos)
         pdf.ln(1)
-        _table_tableur(pdf, lignes or [])
+        _table_tableur(pdf, base)
+        _table_options(pdf, options_chiffrees)
         if document == "devis":
             _options_variantes(pdf, infos)
         _bloc_final(pdf, infos, totaux)
@@ -1788,7 +1913,8 @@ def generer_pdf_devis(entreprise, infos, lignes, totaux, mise_en_forme=None, doc
     _entete_page1(pdf, ent, infos)
     _objet_chantier(pdf, infos)
     pdf.ln(2)
-    _tableau_lignes(pdf, lignes or [])
+    _tableau_lignes(pdf, base)
+    _table_options(pdf, options_chiffrees)
     if document == "devis":
         _options_variantes(pdf, infos)
     _bloc_final(pdf, infos, totaux)
@@ -2387,6 +2513,8 @@ def _df_edition(lignes) -> pd.DataFrame:
                                         + df.loc[sans_pu, "mo_unit"].fillna(0))
     df["mo_active"] = pd.Series([True if _vide(v) else bool(v) for v in df["mo_active"]],
                                 index=df.index, dtype=bool)
+    df["option"] = pd.Series([False if _vide(v) else bool(v) for v in df["option"]],
+                             index=df.index, dtype=bool)
     for c in ("groupe", "designation", "unite"):
         df[c] = pd.Series([_texte(v) for v in df[c]], index=df.index, dtype="string")
     return df
@@ -2433,7 +2561,8 @@ def lignes_depuis_editeur(df):
                                             _num(r.get("mo_unit")), mo_active)
         lignes.append({"groupe": _texte(r.get("groupe")), "designation": desig, "unite": unite,
                        "quantite": q, "prix_fourniture": fourn, "mo_unit": mo,
-                       "mo_active": bool(mo_active), "prix_unitaire": pu, "montant_ht": q * pu})
+                       "mo_active": bool(mo_active), "prix_unitaire": pu, "montant_ht": q * pu,
+                       "option": False if _vide(r.get("option")) else bool(r.get("option"))})
     return lignes, erreurs
 
 
@@ -2524,11 +2653,15 @@ def dialog_modifier_devis(numero, taux_horaire):
     st.caption("« + » sous le tableau = ligne vide · cocher une ligne puis 🗑️ = suppression · "
                "pour réordonner, change « Ordre » puis « Appliquer l'ordre ».")
     st.caption("✏️ Dans une désignation : **…** pour le gras, --…-- pour le souligné (rendu sur le PDF).")
+    st.caption("☑️ Coche « Option » pour une ligne en supplément : son prix s'affiche mais ne compte "
+               "pas dans le total ; le client coche la case ☐ sur le PDF s'il la retient.")
     edite = st.data_editor(
         etat["df"], num_rows="dynamic", use_container_width=True,
-        column_order=["ordre", "groupe", "designation", "unite", "quantite", "prix_unitaire"],
+        column_order=["ordre", "option", "groupe", "designation", "unite", "quantite", "prix_unitaire"],
         column_config={
             "ordre": st.column_config.NumberColumn("Ordre", step=1, format="%d", width="small"),
+            "option": st.column_config.CheckboxColumn("Option", width="small",
+                help="Ligne en supplément, non comprise dans le total (le client la coche s'il la retient)."),
             "groupe": st.column_config.TextColumn("Ensemble"),
             "designation": st.column_config.TextColumn("Désignation", width="large"),
             "unite": st.column_config.TextColumn("Unité", width="small"),
@@ -2613,6 +2746,10 @@ def dialog_modifier_devis(numero, taux_horaire):
     m[3].metric("Total HT", eur(totaux["total_ht"]))
     m[4].metric(f"TVA {tva_pct:g} %", eur(totaux["montant_tva"]))
     m[5].metric("Total TTC", eur(totaux["total_ttc"]))
+    if totaux.get("options_ht"):
+        st.caption(f"Options (en supplément, hors total) : + {eur(totaux['options_ht'])} HT · "
+                   f"Total HT avec toutes les options : {eur(totaux['total_ht_avec_options'])} · "
+                   f"Total TTC avec options : {eur(totaux['total_ttc_avec_options'])}")
 
     # ---- Mise en forme propre à ce devis ----
     ent = charger_entreprise()
@@ -2712,7 +2849,7 @@ def lignes_propres(lignes) -> list:
         propres.append({"groupe": _texte(lg.get("groupe")), "designation": _texte(lg.get("designation")),
                         "unite": _texte(lg.get("unite")), "quantite": q, "prix_fourniture": fourn,
                         "mo_unit": mo, "mo_active": bool(mo_active), "prix_unitaire": pu,
-                        "montant_ht": q * pu})
+                        "montant_ht": q * pu, "option": bool(lg.get("option"))})
     return propres
 
 
@@ -2884,7 +3021,7 @@ def grille_lignes_devis(lignes) -> list:
     (pour la bascule « fourniture seule »), tant que leur PU n'est pas modifié."""
     st.session_state.setdefault("nd_gid", "0")
     gid = st.session_state["nd_gid"]
-    colonnes = {"_id": "object", "Section": "string", "Désignation": "string",
+    colonnes = {"_id": "object", "Option": "bool", "Section": "string", "Désignation": "string",
                 "Unité": "string", "Quantité": "float", "PU HT (€)": "float", "Total HT (€)": "float"}
     # La grille « source » n'est construite qu'UNE fois par génération (nd_gid) et
     # mémorisée. Si on la reconstruisait à chaque frappe, st.data_editor recalerait
@@ -2893,7 +3030,8 @@ def grille_lignes_devis(lignes) -> list:
     # action volontaire (ajout / suppression / bascule) ne régénère la grille.
     if st.session_state.get("nd_grille_src_gid") != gid:
         if lignes:
-            df = pd.DataFrame([{"_id": lg.get("_id"), "Section": _texte(lg.get("groupe")),
+            df = pd.DataFrame([{"_id": lg.get("_id"), "Option": bool(lg.get("option")),
+                                "Section": _texte(lg.get("groupe")),
                                 "Désignation": _texte(lg.get("designation")),
                                 "Unité": _texte(lg.get("unite")) or "u",
                                 "Quantité": _num(lg.get("quantite")),
@@ -2904,15 +3042,17 @@ def grille_lignes_devis(lignes) -> list:
             df = pd.DataFrame({c: pd.Series(dtype=t) for c, t in colonnes.items()})
         # Colonnes texte en type « string » pandas : une cellule ajoutée et laissée
         # vide s'affiche vide (et non « None ») tant que la grille reste figée.
-        df = df.astype({"Section": "string", "Désignation": "string", "Unité": "string"})
+        df = df.astype({"Option": "bool", "Section": "string", "Désignation": "string", "Unité": "string"})
         st.session_state["nd_grille_src"] = df
         st.session_state["nd_grille_src_gid"] = gid
     df = st.session_state["nd_grille_src"]
     edited = st.data_editor(
         df, num_rows="dynamic", use_container_width=True,
         key=f"nd_grille_{gid}",
-        column_order=["Section", "Désignation", "Unité", "Quantité", "PU HT (€)", "Total HT (€)"],
+        column_order=["Option", "Section", "Désignation", "Unité", "Quantité", "PU HT (€)", "Total HT (€)"],
         column_config={
+            "Option": st.column_config.CheckboxColumn("Option", width="small",
+                help="Ligne en supplément, non comprise dans le total (le client la coche s'il la retient)."),
             "Section": st.column_config.TextColumn("Section", help="Regroupe des lignes (facultatif)"),
             "Désignation": st.column_config.TextColumn("Désignation", width="large"),
             "Unité": st.column_config.TextColumn("Unité", width="small"),
@@ -2937,7 +3077,8 @@ def grille_lignes_devis(lignes) -> list:
         nouvelles.append({"_id": ident, "groupe": _texte(r.get("Section")), "designation": desig,
                           "unite": unite or "u", "quantite": q, "prix_fourniture": fourn,
                           "mo_unit": mo, "mo_active": bool(mo_active), "prix_unitaire": pu,
-                          "montant_ht": q * pu})
+                          "montant_ht": q * pu,
+                          "option": False if _vide(r.get("Option")) else bool(r.get("Option"))})
     return nouvelles
 
 
@@ -3079,6 +3220,8 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
                "Le total de chaque ligne et les totaux se recalculent tout seuls.")
     st.caption("✏️ Mise en forme d'une désignation sur le PDF : entoure le texte de **…** pour le "
                "**gras**, de --…-- pour le souligné. Ex. : `Pose **comprise** --option--`.")
+    st.caption("☑️ Coche « Option » sur une ligne pour la proposer en supplément : son prix s'affiche "
+               "mais ne compte pas dans le total ; le client coche la case ☐ sur le PDF s'il la retient.")
     if not lignes:
         st.info("Aucune ligne : cherche un ouvrage, clique un poste fréquent, ou ajoute directement "
                 "une ligne dans le tableau ci-dessous.")
@@ -3132,6 +3275,10 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
     m1.metric("Total HT", _eur(totaux["total_ht"]))
     m2.metric(f"TVA {tva_pct:g} %", _eur(totaux["montant_tva"]))
     m3.metric("Total TTC", _eur(totaux["total_ttc"]))
+    if totaux.get("options_ht"):
+        st.caption(f"Options (en supplément, hors total) : + {_eur(totaux['options_ht'])} HT · "
+                   f"Total HT avec toutes les options : {_eur(totaux['total_ht_avec_options'])} · "
+                   f"Total TTC avec options : {_eur(totaux['total_ttc_avec_options'])}")
     if forfait_actif:
         st.caption(f"Montant forfaitaire : total HT saisi directement ({_eur(totaux['total_ht'])}).")
     else:
