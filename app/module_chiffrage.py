@@ -850,9 +850,10 @@ def _html_to_markers(html_str) -> str:
     return _segments_to_markers(p.segments).strip()
 
 
-def generer_excel_devis(entreprise, infos, lignes, totaux) -> bytes:
+def generer_excel_devis(entreprise, infos, lignes, totaux, afficher_ttc=True) -> bytes:
     """Devis Excel mis en forme (en-tête société, destinataire, tableau, totaux),
-    calibré pour tenir sur une seule page A4 à l'impression / l'export PDF."""
+    calibré pour tenir sur une seule page A4 à l'impression / l'export PDF.
+    `afficher_ttc` décoché : devis en HT seul (sans TVA ni TTC, total mis en avant = HT)."""
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
     from openpyxl.utils import get_column_letter
@@ -991,13 +992,17 @@ def generer_excel_devis(entreprise, infos, lignes, totaux) -> bytes:
               totaux.get("total_ht_brut", totaux.get("total_ht", 0)) - totaux.get("sous_total_ht", 0))
     if totaux.get("remise_montant"):
         total("Remise", -totaux["remise_montant"])
-    total("Total HT", totaux.get("total_ht", 0), bold=True)
-    total(f"TVA ({totaux.get('tva_pct', 0):g} %)", totaux.get("montant_tva", 0))
-    total("TOTAL TTC", totaux.get("total_ttc", 0), bold=True, size=12, fill=HEADER_FILL)
+    if afficher_ttc:
+        total("Total HT", totaux.get("total_ht", 0), bold=True)
+        total(f"TVA ({totaux.get('tva_pct', 0):g} %)", totaux.get("montant_tva", 0))
+        total("TOTAL TTC", totaux.get("total_ttc", 0), bold=True, size=12, fill=HEADER_FILL)
+    else:
+        total("TOTAL HT", totaux.get("total_ht", 0), bold=True, size=12, fill=HEADER_FILL)
     if totaux.get("options_ht"):
         r += 1
         total("Total HT avec options", totaux.get("total_ht_avec_options", 0), bold=True)
-        total("TOTAL TTC avec options", totaux.get("total_ttc_avec_options", 0), bold=True, size=11)
+        if afficher_ttc:
+            total("TOTAL TTC avec options", totaux.get("total_ttc_avec_options", 0), bold=True, size=11)
 
     ws.print_area = f"A1:E{r}"
     ws.page_setup.orientation = "portrait"
@@ -3510,7 +3515,9 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
         afficher_apercu(ent, mef_devis, infos, propres, totaux)
     if pret:
         with st.expander("Autres exports"):
-            st.download_button("📊 Exporter ce devis (Excel)", generer_excel_devis(ent, infos, propres, totaux),
+            st.download_button("📊 Exporter ce devis (Excel)",
+                               generer_excel_devis(ent, infos, propres, totaux,
+                                                   afficher_ttc=mef_devis.get("afficher_ttc", True)),
                                f"{numero}.xlsx",
                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                key="nd_excel")
