@@ -31,7 +31,7 @@ UNITES = ["u", "ml", "m2", "m3", "h", "ens", "forfait", "kg"]
 FAMILLES = ["Chauffage", "Ventilation", "Climatisation", "Plomberie", "Régulation", "Divers"]
 CLIENT_COLS = ["nom", "adresse", "telephone", "email", "siret"]
 DEVIS_COLS = ["numero", "date_devis", "client_nom", "client_adresse", "date_debut",
-              "duree", "marge_pct", "tva_pct", "lignes_json", "statut"]
+              "duree", "marge_pct", "tva_pct", "lignes_json", "statut", "montant_forfait"]
 STATUTS = ["En attente", "Accepté", "Refusé"]
 TVA_AUTORISEES = [0.0, 5.5, 10.0, 20.0]
 # Factures : snapshot figé d'un devis (lignes/totaux copiés à la création,
@@ -209,6 +209,7 @@ def init_db():
             PRIMARY KEY (owner, cle))"""))
     # migration douce : colonnes ajoutées après coup (jamais supprimées)
     _ajouter_colonnes("ouvrages", {"famille": "TEXT", "favori": "BOOLEAN"})
+    _ajouter_colonnes("devis", {"montant_forfait": "DOUBLE PRECISION"})
     _ajouter_colonnes("devis_complements", {"mise_en_forme": "TEXT", "options_variantes": "TEXT"})
     _migrer_isolation()
     init_utilisateurs()
@@ -822,14 +823,18 @@ def generer_excel_devis(entreprise, infos, lignes, totaux) -> bytes:
            align="center" if j else "left", border_=border)
     r += 1
 
+    forfait = bool(infos.get("forfait"))
     for lg in lignes:
         sc(f"A{r}", lg.get("designation") or "", font=Font(size=9), border_=border, wrap=True)
         sc(f"B{r}", lg.get("quantite") or 0, font=Font(size=9), align="center", border_=border)
         sc(f"C{r}", lg.get("unite") or "", font=Font(size=9), align="center", border_=border)
-        d = sc(f"D{r}", lg.get("prix_unitaire") or 0, font=Font(size=9), align="right", border_=border)
-        e = sc(f"E{r}", lg.get("montant_ht") or 0, font=Font(size=9), align="right", border_=border)
-        d.number_format = '#,##0.00'
-        e.number_format = '#,##0.00'
+        d = sc(f"D{r}", "" if forfait else (lg.get("prix_unitaire") or 0),
+               font=Font(size=9), align="right", border_=border)
+        e = sc(f"E{r}", "" if forfait else (lg.get("montant_ht") or 0),
+               font=Font(size=9), align="right", border_=border)
+        if not forfait:
+            d.number_format = '#,##0.00'
+            e.number_format = '#,##0.00'
         r += 1
 
     r += 1
@@ -842,7 +847,8 @@ def generer_excel_devis(entreprise, infos, lignes, totaux) -> bytes:
         c.number_format = '#,##0.00 "€"'
         r += 1
 
-    total("Sous-total HT", totaux.get("sous_total_ht", 0))
+    if not forfait:
+        total("Sous-total HT", totaux.get("sous_total_ht", 0))
     if totaux.get("marge_pct"):
         total(f"Marge ({totaux['marge_pct']:g} %)",
               totaux.get("total_ht_brut", totaux.get("total_ht", 0)) - totaux.get("sous_total_ht", 0))
@@ -908,13 +914,19 @@ def montant_ligne(ligne) -> float:
     return _num(ligne.get("quantite")) * _num(ligne.get("prix_unitaire"))
 
 
-def calculer_totaux(lignes, marge_pct=0, tva_pct=0, remise_type="%", remise_valeur=0) -> dict:
+def calculer_totaux(lignes, marge_pct=0, tva_pct=0, remise_type="%", remise_valeur=0,
+                    forfait=None) -> dict:
     """Sous-total -> marge -> remise globale (% ou €) -> total HT -> TVA -> TTC.
-    Clés compatibles avec generer_pdf_devis."""
+    Clés compatibles avec generer_pdf_devis. Si `forfait` > 0, le total HT brut est
+    ce montant saisi directement (prix global), sans somme des lignes ni marge."""
     marge, tva, rv = _num(marge_pct), _num(tva_pct), max(_num(remise_valeur), 0.0)
     remise_type = "€" if remise_type == "€" else "%"
-    sous = sum(montant_ligne(l) for l in lignes)
-    brut = sous * (1 + marge / 100)
+    forf = _num(forfait, 0.0)
+    if forf > 0:
+        marge, sous, brut = 0.0, forf, forf   # prix forfaitaire : pas de détail ni de marge
+    else:
+        sous = sum(montant_ligne(l) for l in lignes)
+        brut = sous * (1 + marge / 100)
     remise = min(rv, brut) if remise_type == "€" else brut * min(rv, 100.0) / 100
     total_ht = brut - remise
     montant_tva = total_ht * tva / 100
@@ -930,7 +942,8 @@ def total_devis_ttc(rec) -> float:
     except Exception:
         lignes = []
     return calculer_totaux(lignes, rec.get("marge_pct"), rec.get("tva_pct"),
-                           rec.get("remise_type"), rec.get("remise_valeur"))["total_ttc"]
+                           rec.get("remise_type"), rec.get("remise_valeur"),
+                           forfait=rec.get("montant_forfait"))["total_ttc"]
 
 
 # ----------------------------------------------------------------------------
@@ -1135,6 +1148,7 @@ class _PDFDevis(FPDF):
         super().__init__(format="A4")
         self.ent, self.infos, self.mef = ent, infos, mef
         self.document = document            # "devis" ou "facture"
+        self.forfait = bool(infos.get("forfait"))   # prix global : cases prix/ligne vides
         self.titre = "FACTURE" if document == "facture" else "DEVIS"
         self.style = STYLES[mef["modele"]]
         self.accent = _rgb(mef["couleur_accent"])
@@ -1389,7 +1403,8 @@ def _ligne_tableau(pdf, lg, zebre):
     pdf.multi_cell(l_desig, inter, designation, align="L")
     pdf.set_xy(x + l_desig, y + st_["marge_ligne"] / 2)
     valeurs = (_txt(_texte(lg.get("unite"))), _qte(lg.get("quantite")),
-               pdf.euro(lg.get("prix_unitaire")), pdf.euro(montant_ligne(lg)))
+               "" if pdf.forfait else pdf.euro(lg.get("prix_unitaire")),
+               "" if pdf.forfait else pdf.euro(montant_ligne(lg)))
     for (_, largeur, align), valeur in zip(COLONNES_PDF[1:], valeurs):
         pdf.cell(largeur, inter, valeur, align=align)
     if not st_["zebre"]:
@@ -1429,7 +1444,7 @@ def _tableau_lignes(pdf, lignes):
         for lg in items:
             _ligne_tableau(pdf, lg, zebre=rang % 2 == 1)
             rang += 1
-        if nom_groupe:
+        if nom_groupe and not pdf.forfait:   # pas de sous-total chiffré en mode forfait
             if pdf.will_page_break(h_sous_total):
                 _saut_de_page_tableau(pdf)
             pdf.set_x(pdf.l_margin)
@@ -1788,7 +1803,8 @@ def _table_tableur(pdf, lignes):
         pdf.set_xy(x0 + 1, y0 + 1.5)
         pdf.multi_cell(wdes - 2, 4.4, desig, align="L")
         valeurs = (_qte(lg.get("quantite")), _texte(lg.get("unite")),
-                   pdf.euro(lg.get("prix_unitaire")), pdf.euro(montant_ligne(lg)))
+                   "" if pdf.forfait else pdf.euro(lg.get("prix_unitaire")),
+                   "" if pdf.forfait else pdf.euro(montant_ligne(lg)))
         xx = x0 + wdes
         for (_, w, al), v in zip(COLS_TABLEUR[1:], valeurs):
             pdf.set_xy(xx, y0)
@@ -2361,7 +2377,9 @@ def dialog_modifier_devis(numero, taux_horaire):
             "ed_date": d, "ed_tva": tva if tva in TVA_AUTORISEES else 20.0,
             "ed_date_debut": _texte(rec.get("date_debut")), "ed_duree": _texte(rec.get("duree")),
             "ed_marge": _num(rec.get("marge_pct")), "ed_remise_type": comp["remise_type"],
-            "ed_remise_valeur": comp["remise_valeur"], "ed_mentions": comp["mentions"]})
+            "ed_remise_valeur": comp["remise_valeur"], "ed_mentions": comp["mentions"],
+            "ed_forfait": _num(rec.get("montant_forfait")) > 0,
+            "ed_forfait_montant": _num(rec.get("montant_forfait"))})
 
     rec = etat["rec"]
     st.caption(f"Devis **{numero}** — statut : {_texte(rec.get('statut')) or 'En attente'}"
@@ -2387,6 +2405,12 @@ def dialog_modifier_devis(numero, taux_horaire):
     remise_valeur = c8.number_input(f"Remise ({remise_type})", min_value=0.0, step=1.0,
                                     key="ed_remise_valeur")
     mentions = st.text_area("Mentions libres (imprimées sur le PDF)", key="ed_mentions", height=68)
+    st.checkbox("Montant forfaitaire global (un seul prix, sans prix par ligne)", key="ed_forfait",
+                help="Les lignes décrivent les prestations sans prix unitaire ; le montant total HT "
+                     "saisi devient le total du devis (P.U. et totaux par ligne masqués sur le PDF).")
+    if st.session_state.get("ed_forfait"):
+        st.number_input("Montant total HT du devis (€)", min_value=0.0, step=10.0,
+                        key="ed_forfait_montant")
 
     # ---- Lignes ----
     st.markdown("**Lignes du devis**")
@@ -2439,7 +2463,10 @@ def dialog_modifier_devis(numero, taux_horaire):
 
     # ---- Validation + recalcul en direct ----
     lignes, erreurs = lignes_depuis_editeur(edite)
-    totaux = calculer_totaux(lignes, marge_pct, tva_pct, remise_type, remise_valeur)
+    forfait_actif = bool(st.session_state.get("ed_forfait"))
+    forfait_montant = _num(st.session_state.get("ed_forfait_montant")) if forfait_actif else 0.0
+    totaux = calculer_totaux(lignes, marge_pct, tva_pct, remise_type, remise_valeur,
+                             forfait=forfait_montant if forfait_actif else None)
     if remise_type == "%" and remise_valeur > 100:
         erreurs.append("Remise : 100 % maximum.")
     if remise_type == "€" and remise_valeur > totaux["total_ht_brut"] + 1e-9:
@@ -2483,10 +2510,12 @@ def dialog_modifier_devis(numero, taux_horaire):
              "client_tel": "", "date": date_devis.strftime("%d/%m/%Y"),
              "validite": (date_devis + timedelta(days=int(vj))).strftime("%d/%m/%Y") if vj.isdigit() else None,
              "validite_jours": ent.get("validite_jours"), "date_debut": date_debut,
-             "duree": duree, "mentions": mentions.strip(), "options": options_devis}
+             "duree": duree, "mentions": mentions.strip(), "options": options_devis,
+             "forfait": "oui" if forfait_actif else ""}
     champs = {"date_devis": str(date_devis), "client_nom": client_nom.strip(),
               "client_adresse": client_adresse, "date_debut": date_debut, "duree": duree,
               "marge_pct": float(marge_pct), "tva_pct": float(tva_pct),
+              "montant_forfait": float(forfait_montant) if forfait_actif else None,
               "lignes_json": json.dumps(lignes, ensure_ascii=False)}
 
     a1, a2, a3, a4 = st.columns(4)
@@ -2668,6 +2697,9 @@ def _cb_dupliquer(devis):
     st.session_state["nd_marge"] = _num(rec.get("marge_pct"))
     if _num(rec.get("tva_pct"), -1) in TVA_AUTORISEES:
         st.session_state["nd_tva"] = _num(rec.get("tva_pct"))
+    forf = _num(rec.get("montant_forfait"))
+    st.session_state["nd_forfait"] = forf > 0
+    st.session_state["nd_forfait_montant"] = forf
     _bump_grille()
 
 
@@ -2912,12 +2944,22 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
                                         key="nd_remise_valeur")
         st.checkbox("Fourniture seule (sans main-d'œuvre)", key="nd_sans_mo", on_change=_cb_sans_mo,
                     help="Recalcule le prix des lignes venues de la bibliothèque, avec ou sans pose.")
+        st.checkbox("Montant forfaitaire global (un seul prix, sans prix par ligne)", key="nd_forfait",
+                    help="Les lignes décrivent les prestations sans prix unitaire ; tu saisis un "
+                         "montant total HT qui devient le total du devis (P.U. et totaux par ligne "
+                         "n'apparaissent pas sur le PDF).")
+        if st.session_state.get("nd_forfait"):
+            st.number_input("Montant total HT du devis (€)", min_value=0.0, step=10.0,
+                            key="nd_forfait_montant")
         st.markdown("**Présentation du devis**")
         mef_devis, surcharge_devis, options_devis = choix_mise_en_forme_devis(
             mef_entreprise, None, "nd_mef")
 
+    forfait_actif = bool(st.session_state.get("nd_forfait"))
+    forfait_montant = _num(st.session_state.get("nd_forfait_montant")) if forfait_actif else 0.0
     propres = lignes_propres(lignes)
-    totaux = calculer_totaux(propres, marge_pct, tva_pct, remise_type, remise_valeur)
+    totaux = calculer_totaux(propres, marge_pct, tva_pct, remise_type, remise_valeur,
+                             forfait=forfait_montant if forfait_actif else None)
     if remise_type == "%" and remise_valeur > 100:
         erreurs.append("Remise : 100 % maximum.")
     if remise_type == "€" and remise_valeur > totaux["total_ht_brut"] + 1e-9:
@@ -2926,11 +2968,14 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
     m1.metric("Total HT", _eur(totaux["total_ht"]))
     m2.metric(f"TVA {tva_pct:g} %", _eur(totaux["montant_tva"]))
     m3.metric("Total TTC", _eur(totaux["total_ttc"]))
-    details = [f"marge {marge_pct:g} % : + {_eur(totaux['total_ht_brut'] - totaux['sous_total_ht'])}"
-               if marge_pct else "",
-               f"remise : - {_eur(totaux['remise_montant'])}" if totaux["remise_montant"] else ""]
-    if any(details):
-        st.caption("Total HT calculé avec " + " et ".join(d for d in details if d) + ".")
+    if forfait_actif:
+        st.caption(f"Montant forfaitaire : total HT saisi directement ({_eur(totaux['total_ht'])}).")
+    else:
+        details = [f"marge {marge_pct:g} % : + {_eur(totaux['total_ht_brut'] - totaux['sous_total_ht'])}"
+                   if marge_pct else "",
+                   f"remise : - {_eur(totaux['remise_montant'])}" if totaux["remise_montant"] else ""]
+        if any(details):
+            st.caption("Total HT calculé avec " + " et ".join(d for d in details if d) + ".")
 
     # ---- ④ Terminer ----
     st.markdown("#### ④ Terminer")
@@ -2939,7 +2984,8 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
              "date": date_devis.strftime("%d/%m/%Y"),
              "validite": (date_devis + timedelta(days=int(vj))).strftime("%d/%m/%Y") if vj.isdigit() else None,
              "validite_jours": ent.get("validite_jours"), "objet": objet, "date_debut": date_debut,
-             "duree": duree, "mentions": remarques.strip(), "options": options_devis}
+             "duree": duree, "mentions": remarques.strip(), "options": options_devis,
+             "forfait": "oui" if forfait_actif else ""}
     pret = bool(lignes) and not erreurs
 
     a1, a2, a3 = st.columns(3)
@@ -2953,6 +2999,7 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
             champs = {"date_devis": str(date_devis), "client_nom": client_nom.strip(),
                       "client_adresse": client_adresse, "date_debut": date_debut, "duree": duree,
                       "marge_pct": float(marge_pct), "tva_pct": float(tva_pct),
+                      "montant_forfait": float(forfait_montant) if forfait_actif else None,
                       "lignes_json": json.dumps(propres, ensure_ascii=False)}
             if deja_enregistre:
                 ok = mettre_a_jour_devis(numero, champs)
@@ -3220,14 +3267,17 @@ def main():
                 lignes_rec = json.loads(rec["lignes_json"]) if rec["lignes_json"] else []
             except Exception:
                 lignes_rec = []
+            forfait_rec = _num(rec.get("montant_forfait"))
             totaux_rec = calculer_totaux(lignes_rec, rec.get("marge_pct"), rec.get("tva_pct"),
-                                         rec.get("remise_type"), rec.get("remise_valeur"))
+                                         rec.get("remise_type"), rec.get("remise_valeur"),
+                                         forfait=forfait_rec if forfait_rec > 0 else None)
             infos_rec = {"numero": rec["numero"], "client": rec["client_nom"],
                          "client_adresse": rec["client_adresse"], "date": rec["date_devis"],
                          "validite_jours": charger_entreprise().get("validite_jours"),
                          "date_debut": rec["date_debut"], "duree": rec["duree"],
                          "mentions": _texte(rec.get("mentions")),
-                         "options": _texte(rec.get("options_variantes"))}
+                         "options": _texte(rec.get("options_variantes")),
+                         "forfait": "oui" if forfait_rec > 0 else ""}
             pdf_rec = generer_pdf_devis(charger_entreprise(), infos_rec, lignes_rec, totaux_rec,
                                         mise_en_forme=surcharge_mise_en_forme(rec.get("mise_en_forme")))
             cP, cM = st.columns(2)
