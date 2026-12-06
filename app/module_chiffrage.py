@@ -3003,7 +3003,7 @@ def galerie_modeles(base, couleur, cle) -> str:
         with cols[i % 2]:
             png = _vignette_modele(ent_json, k, couleur, sig)
             if png:
-                st.image(png, width="stretch")
+                _image_inline(png)
             choisi = st.session_state[etat] == k
             if st.button(("✅ " if choisi else "") + MODELES[k], key=f"{cle}_pick_{k}",
                          width="stretch", type="primary" if choisi else "secondary"):
@@ -3011,6 +3011,20 @@ def galerie_modeles(base, couleur, cle) -> str:
                 st.rerun()
     st.caption(DESCRIPTION_MODELES.get(st.session_state[etat], ""))
     return st.session_state[etat]
+
+
+def _image_inline(png_bytes, caption=None):
+    """Affiche une image PNG en data-URI base64 (inline), sans passer par le endpoint
+    /media/ de Streamlit — celui-ci « perd » parfois les octets issus d'une fonction
+    @st.cache_data sur Streamlit Cloud, ce qui donnait « Image source error » (aperçu cassé)."""
+    import base64
+    b64 = base64.b64encode(png_bytes).decode()
+    st.markdown(
+        f'<img src="data:image/png;base64,{b64}" '
+        f'style="width:100%;height:auto;border-radius:4px;" alt="{caption or ""}"/>',
+        unsafe_allow_html=True)
+    if caption:
+        st.caption(caption)
 
 
 def afficher_apercu(ent, mef, infos=None, lignes=None, totaux=None):
@@ -3025,7 +3039,7 @@ def afficher_apercu(ent, mef, infos=None, lignes=None, totaux=None):
                                  ensure_ascii=False, sort_keys=True, default=str),
                       signature_logo)
     if png:
-        st.image(png, caption="Aperçu — page 1", width="stretch")
+        _image_inline(png, caption="Aperçu — page 1")
     else:
         st.info("Aperçu indisponible : installe le module pypdfium2 (requirements.txt).")
 
