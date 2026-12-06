@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<link href="https://cdnjs.cloudflare.com/ajax/libs/quill/2.0.3/quill.snow.min.css" rel="stylesheet">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/quill/2.0.3/quill.js"></script>
+<style>
+  html,body{margin:0;padding:0;background:transparent;font-family:Arial,Helvetica,sans-serif;}
+  #wrap{padding:2px;}
+  #editor{min-height:120px;background:#ffffff;color:#1b1b1b;font-size:15px;}
+  .ql-toolbar.ql-snow,.ql-container.ql-snow{border-color:#cfcfcf;}
+  .ql-toolbar.ql-snow{border-top-left-radius:6px;border-top-right-radius:6px;background:#f6f6f6;}
+  .ql-container.ql-snow{border-bottom-left-radius:6px;border-bottom-right-radius:6px;}
+  #symbols{margin:8px 0 2px;display:flex;flex-wrap:wrap;gap:4px;align-items:center;}
+  #symbols .lbl{font-size:12px;color:#888;margin-right:4px;}
+  #symbols button{min-width:34px;height:30px;border:1px solid #cfcfcf;border-radius:6px;background:#fff;color:#1b1b1b;cursor:pointer;font-size:15px;line-height:1;}
+  #symbols button:hover{background:#eee;}
+  #symbols select{height:30px;border:1px solid #cfcfcf;border-radius:6px;background:#fff;color:#1b1b1b;font-size:14px;padding:0 6px;}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="editor"></div>
+  <div id="symbols"><span class="lbl">Symboles (ins&eacute;r&eacute;s au curseur) :</span></div>
+</div>
+<script>
+var SYMS=["Ø","m²","m³","°","°C","€","±","×","‰","→",
+          "½","¾","¼","µ","Ω","π","Δ","≈","≤","≥",
+          "≠","√","∞","•","…","«","»","“","”","✓",
+          "✗","©","®","™","↑","↓","←","∑","÷"];
+function send(type,data){window.parent.postMessage(Object.assign({isStreamlitMessage:true,type:type},data||{}),"*");}
+function setValue(v){send("streamlit:setComponentValue",{value:v,dataType:"json"});}
+function setH(){send("streamlit:setFrameHeight",{height:(document.documentElement.scrollHeight||300)});}
+var quill=null, inited=false, lastRange=null;
+function insertAtCursor(s){
+  if(!quill)return;
+  var r=quill.getSelection()||lastRange;
+  var i=r?r.index:quill.getLength();
+  quill.insertText(i,s,"user");
+  lastRange={index:i+s.length,length:0};
+  quill.setSelection(i+s.length,0,"user");
+  setValue(quill.root.innerHTML);
+}
+function build(initialHTML, full){
+  var TB = full
+    ? [["bold","italic","underline"],[{"color":[]}],[{"size":["small",false,"large","huge"]}],
+       [{"list":"ordered"},{"list":"bullet"}],[{"align":[]}]]
+    : [["bold","italic","underline"]];
+  quill=new Quill("#editor",{modules:{toolbar:TB},theme:"snow"});
+  if(initialHTML){try{quill.clipboard.dangerouslyPasteHTML(initialHTML);}catch(e){}}
+  quill.on("selection-change",function(range){ if(range) lastRange=range; });
+  quill.on("text-change",function(){ var r=quill.getSelection(); if(r) lastRange=r; setValue(quill.root.innerHTML); setH(); });
+  var bar=document.getElementById("symbols");
+  var seen={};
+  SYMS.slice(0,10).forEach(function(s){
+    seen[s]=1;
+    var b=document.createElement("button");b.type="button";b.textContent=s;
+    b.addEventListener("mousedown",function(e){e.preventDefault();});
+    b.addEventListener("click",function(){insertAtCursor(s);});
+    bar.appendChild(b);
+  });
+  var sel=document.createElement("select");
+  var o0=document.createElement("option");o0.value="";o0.textContent="+ plus…";sel.appendChild(o0);
+  SYMS.forEach(function(s){ if(seen[s])return; seen[s]=1;
+    var o=document.createElement("option");o.value=s;o.textContent=s;sel.appendChild(o);});
+  sel.addEventListener("change",function(){ if(sel.value){insertAtCursor(sel.value);sel.value="";} });
+  bar.appendChild(sel);
+  setH();
+}
+window.addEventListener("message",function(e){
+  if(!e.data||e.data.type!=="streamlit:render")return;
+  var args=e.data.args||{};
+  if(!inited){ inited=true; build(args.value||"", !!args.full); setValue(quill.root.innerHTML); setH(); }
+});
+send("streamlit:componentReady",{apiVersion:1});
+setH();
+</script>
+</body>
+</html>

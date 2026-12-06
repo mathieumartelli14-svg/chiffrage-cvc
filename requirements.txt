@@ -6,4 +6,5 @@ fpdf2
 pypdfium2
 pillow
 openpyxl
+python-docx
 streamlit-quill

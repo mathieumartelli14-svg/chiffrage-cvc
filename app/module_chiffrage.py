@@ -15,11 +15,12 @@ from email.message import EmailMessage
 from html.parser import HTMLParser
 from collections import OrderedDict
 from datetime import date, datetime, timedelta
-from io import BytesIO
+from io import BytesIO, StringIO
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as _components
 try:
     from streamlit_quill import st_quill
     _QUILL_OK = True
@@ -27,6 +28,15 @@ except Exception:   # module optionnel : repli sur l'éditeur par clic si indisp
     _QUILL_OK = False
 from fpdf import FPDF
 from sqlalchemy import create_engine, inspect, text
+
+# Éditeur de texte riche « maison » (composant Streamlit) : barre gras/italique/souligné
+# + insertion de symboles à l'endroit du curseur. Repli automatique si indisponible.
+try:
+    _RICH_DIR = Path(__file__).resolve().parent / "rich_editor"
+    _rich_component = (_components.declare_component("cvc_rich_editor", path=str(_RICH_DIR))
+                       if _RICH_DIR.exists() else None)
+except Exception:
+    _rich_component = None
 
 DB_PATH = Path("chiffrage.db")
 ENTREPRISE_PATH = Path("entreprise.json")
@@ -722,6 +732,92 @@ def to_excel_bytes(df) -> bytes:
     return buf.getvalue()
 
 
+def generer_excel_suivi(entreprise, vue) -> bytes:
+    """Tableau de suivi des devis mis en forme (titre, en-tête bleu marine,
+    Total TTC formaté, ligne de total, compteurs par statut)."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
+    from openpyxl.worksheet.properties import PageSetupProperties
+
+    NAVY = "1F3864"
+    HEADER_FILL = "2E5B8C"
+    ALT_FILL = "EEF3F9"
+    thin = Side(style="thin", color="BFBFBF")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Suivi devis"
+    for col, w in {"A": 16, "B": 13, "C": 34, "D": 16, "E": 14, "F": 18}.items():
+        ws.column_dimensions[col].width = w
+
+    def sc(ref, value, *, font=None, fill=None, align=None, border_=None):
+        c = ws[ref]
+        c.value = value
+        if font:
+            c.font = font
+        if fill:
+            c.fill = PatternFill("solid", fgColor=fill)
+        if align:
+            c.alignment = Alignment(horizontal=align, vertical="center")
+        if border_:
+            c.border = border_
+        return c
+
+    sc("A1", entreprise.get("raison_sociale") or "Mon entreprise",
+       font=Font(bold=True, size=14, color=NAVY))
+    sc("F1", f"Édité le {date.today().strftime('%d/%m/%Y')}",
+       font=Font(size=9, color="808080"), align="right")
+    sc("A2", "Suivi des devis", font=Font(bold=True, size=11, color=NAVY))
+
+    entetes = ["N°", "Date", "Client", "Total TTC (€)", "Statut", "Modifié le"]
+    for j, titre in enumerate(entetes):
+        sc(f"{chr(65 + j)}4", titre, font=Font(bold=True, size=10, color="FFFFFF"),
+           fill=HEADER_FILL, align="center" if j != 2 else "left", border_=border)
+
+    r = 5
+    total_ttc = 0.0
+    for _, row in vue.iterrows():
+        fill = ALT_FILL if (r % 2 == 1) else None
+        sc(f"A{r}", _texte(row.get("numero")), font=Font(size=10), border_=border, fill=fill)
+        sc(f"B{r}", _texte(row.get("date_devis")), font=Font(size=10), align="center",
+           border_=border, fill=fill)
+        sc(f"C{r}", _texte(row.get("client_nom")), font=Font(size=10), border_=border, fill=fill)
+        ttc = _num(row.get("total_ttc"))
+        total_ttc += ttc
+        cttc = sc(f"D{r}", ttc, font=Font(size=10), align="right", border_=border, fill=fill)
+        cttc.number_format = '#,##0.00 "€"'
+        sc(f"E{r}", _texte(row.get("statut")), font=Font(size=10), align="center",
+           border_=border, fill=fill)
+        sc(f"F{r}", _texte(row.get("date_modif")), font=Font(size=9, color="606060"),
+           align="center", border_=border, fill=fill)
+        r += 1
+
+    sc(f"C{r}", "TOTAL", font=Font(bold=True, size=10, color="FFFFFF"), fill=HEADER_FILL, align="right")
+    ctot = sc(f"D{r}", total_ttc, font=Font(bold=True, size=10, color="FFFFFF"),
+              fill=HEADER_FILL, align="right")
+    ctot.number_format = '#,##0.00 "€"'
+
+    statuts = [_texte(s) for s in vue.get("statut", [])]
+    r += 2
+    sc(f"A{r}", f"{len(vue)} devis", font=Font(bold=True, size=9, color=NAVY))
+    for st_nom in ("En attente", "Accepté", "Refusé"):
+        n = sum(1 for s in statuts if s == st_nom)
+        if n:
+            r += 1
+            sc(f"A{r}", f"{st_nom} : {n}", font=Font(size=9, color="606060"))
+
+    ws.freeze_panes = "A5"
+    ws.sheet_view.showGridLines = False
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.fitToWidth = 1
+    ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
+
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 def to_excel_multi(feuilles: dict) -> bytes:
     """Exporte plusieurs tableaux dans un seul classeur (une feuille chacun)."""
     buf = BytesIO()
@@ -742,36 +838,40 @@ def sauvegarde_base_excel() -> bytes:
 
 
 def _runs_mise_en_forme(texte):
-    """Découpe un texte balisé **gras** / --souligné-- en segments (texte, gras, souligné).
-    Mêmes marqueurs que le PDF (markdown fpdf2) pour un rendu identique."""
-    segments, buf, gras, souligne, i = [], [], False, False, 0
+    """Découpe un texte balisé **gras** / __italique__ / --souligné-- en segments
+    (texte, gras, italique, souligné). Mêmes marqueurs que le PDF (markdown fpdf2)."""
+    segments, buf, gras, italique, souligne, i = [], [], False, False, False, 0
     s = str(texte)
     while i < len(s):
         if s[i:i + 2] == "**":
             if buf:
-                segments.append(("".join(buf), gras, souligne)); buf = []
+                segments.append(("".join(buf), gras, italique, souligne)); buf = []
             gras = not gras; i += 2
+        elif s[i:i + 2] == "__":
+            if buf:
+                segments.append(("".join(buf), gras, italique, souligne)); buf = []
+            italique = not italique; i += 2
         elif s[i:i + 2] == "--":
             if buf:
-                segments.append(("".join(buf), gras, souligne)); buf = []
+                segments.append(("".join(buf), gras, italique, souligne)); buf = []
             souligne = not souligne; i += 2
         else:
             buf.append(s[i]); i += 1
     if buf:
-        segments.append(("".join(buf), gras, souligne))
+        segments.append(("".join(buf), gras, italique, souligne))
     return segments
 
 
 def _cellule_designation(texte, taille=9):
     """Valeur de cellule Excel : texte simple si aucun marqueur, sinon texte riche
-    (gras/souligné partiels) rendu directement dans Excel — plus de ** ni -- visibles."""
+    (gras/italique/souligné partiels) rendu directement dans Excel."""
     segments = _runs_mise_en_forme(texte)
-    if not any(g or u for _, g, u in segments):
-        return "".join(t for t, _, _ in segments)   # aucun marqueur : texte brut
+    if not any(g or it or u for _, g, it, u in segments):
+        return "".join(t for t, *_ in segments)   # aucun marqueur : texte brut
     from openpyxl.cell.rich_text import CellRichText, TextBlock
     from openpyxl.cell.text import InlineFont
-    blocs = [TextBlock(InlineFont(b=g, u="single" if u else None, sz=taille), t)
-             for t, g, u in segments if t]
+    blocs = [TextBlock(InlineFont(b=g, i=it, u="single" if u else None, sz=taille), t)
+             for t, g, it, u in segments if t]
     return CellRichText(blocs)
 
 
@@ -787,15 +887,17 @@ def _cellule_option(texte, taille=9):
 
 
 def _markers_to_html(texte) -> str:
-    """Texte balisé -> HTML simple (<strong>/<u>) : aperçu et pré-chargement de l'éditeur."""
+    """Texte balisé -> HTML simple (<strong>/<em>/<u>) : aperçu et pré-chargement de l'éditeur."""
     import html as _html
     morceaux = []
-    for t, g, u in _runs_mise_en_forme(texte):
+    for t, g, it, u in _runs_mise_en_forme(texte):
         if not t:
             continue
         frag = _html.escape(t)
         if g:
             frag = f"<strong>{frag}</strong>"
+        if it:
+            frag = f"<em>{frag}</em>"
         if u:
             frag = f"<u>{frag}</u>"
         morceaux.append(frag)
@@ -803,44 +905,48 @@ def _markers_to_html(texte) -> str:
 
 
 def _segments_to_markers(segments) -> str:
-    """Segments (texte, gras, souligné) -> texte balisé **gras** / --souligné--."""
+    """Segments (texte, gras, italique, souligné) -> texte balisé **gras** / __italique__ / --souligné--."""
     out = []
-    for t, g, u in segments:
+    for t, g, it, u in segments:
         if not t:
             continue
-        ouv = ("**" if g else "") + ("--" if u else "")
-        fer = ("--" if u else "") + ("**" if g else "")
+        ouv = ("**" if g else "") + ("__" if it else "") + ("--" if u else "")
+        fer = ("--" if u else "") + ("__" if it else "") + ("**" if g else "")
         out.append(ouv + t + fer)
     return "".join(out)
 
 
 class _HTMLversMarqueurs(HTMLParser):
-    """Convertit le HTML de l'éditeur riche (Quill) en texte balisé **/--."""
+    """Convertit le HTML de l'éditeur riche (Quill) en texte balisé **/__/--."""
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.gras = self.souligne = 0
+        self.gras = self.italique = self.souligne = 0
         self.segments = []
 
     def handle_starttag(self, tag, attrs):
         if tag in ("b", "strong"):
             self.gras += 1
+        elif tag in ("i", "em"):
+            self.italique += 1
         elif tag in ("u", "ins"):
             self.souligne += 1
         elif tag == "br":
-            self.segments.append((" ", False, False))
+            self.segments.append((" ", False, False, False))
 
     def handle_endtag(self, tag):
         if tag in ("b", "strong"):
             self.gras = max(0, self.gras - 1)
+        elif tag in ("i", "em"):
+            self.italique = max(0, self.italique - 1)
         elif tag in ("u", "ins"):
             self.souligne = max(0, self.souligne - 1)
         elif tag == "p":
-            self.segments.append((" ", False, False))
+            self.segments.append((" ", False, False, False))
 
     def handle_data(self, data):
         if data:
             self.segments.append((data.replace("\xa0", " "),
-                                  self.gras > 0, self.souligne > 0))
+                                  self.gras > 0, self.italique > 0, self.souligne > 0))
 
 
 def _html_to_markers(html_str) -> str:
@@ -1015,6 +1121,354 @@ def generer_excel_devis(entreprise, infos, lignes, totaux, afficher_ttc=True) ->
 
     buf = BytesIO()
     wb.save(buf)
+    return buf.getvalue()
+
+
+def _texte_brut(s) -> str:
+    """Désignation en texte simple : retire les marqueurs **/__/-- ou le HTML de l'éditeur."""
+    if _est_html(s):
+        return _sans_html(s)
+    return "".join(t for t, *_ in _runs_mise_en_forme(s))
+
+
+def generer_csv_devis(entreprise, infos, lignes, totaux, afficher_ttc=True) -> bytes:
+    """Lignes du devis en CSV (séparateur « ; », décimales FR, UTF-8 BOM pour Excel français)."""
+    import csv
+    def fr(x):
+        return f"{_num(x):.2f}".replace(".", ",")
+    sortie = StringIO()
+    w = csv.writer(sortie, delimiter=";")
+    w.writerow(["Devis", infos.get("numero", "")])
+    w.writerow(["Client", infos.get("client", "")])
+    w.writerow(["Date", infos.get("date", "")])
+    w.writerow([])
+    w.writerow(["Type", "Désignation", "Quantité", "Unité", "PU HT (€)", "Montant HT (€)"])
+    for lg in (lignes or []):
+        option = _est_option(lg)
+        montant = montant_ligne(lg) if option else _num(lg.get("montant_ht"))
+        w.writerow(["Option" if option else "Ligne",
+                    _texte_brut(lg.get("designation") or ""),
+                    fr(lg.get("quantite")), lg.get("unite") or "",
+                    fr(lg.get("prix_unitaire")), fr(montant)])
+    w.writerow([])
+    if afficher_ttc:
+        w.writerow(["", "", "", "", "Total HT", fr(totaux.get("total_ht"))])
+        w.writerow(["", "", "", "", f"TVA ({_num(totaux.get('tva_pct')):g} %)", fr(totaux.get("montant_tva"))])
+        w.writerow(["", "", "", "", "Total TTC", fr(totaux.get("total_ttc"))])
+    else:
+        w.writerow(["", "", "", "", "Total HT", fr(totaux.get("total_ht"))])
+    if totaux.get("options_ht"):
+        w.writerow(["", "", "", "", "Total HT avec options", fr(totaux.get("total_ht_avec_options"))])
+    return ("﻿" + sortie.getvalue()).encode("utf-8")
+
+
+def generer_png_devis(entreprise, infos, lignes, totaux, mise_en_forme=None, echelle=2.5):
+    """Toutes les pages du devis empilées en une seule image PNG (None si pypdfium2 absent)."""
+    try:
+        import pypdfium2 as pdfium
+    except ImportError:
+        return None
+    from PIL import Image
+    pdf = generer_pdf_devis(entreprise, infos, lignes, totaux, mise_en_forme=mise_en_forme)
+    doc = pdfium.PdfDocument(pdf)
+    pages = [doc[i].render(scale=echelle).to_pil() for i in range(len(doc))]
+    if not pages:
+        return None
+    ecart = 12
+    largeur = max(p.width for p in pages)
+    hauteur = sum(p.height for p in pages) + ecart * (len(pages) - 1)
+    canevas = Image.new("RGB", (largeur, hauteur), "white")
+    y = 0
+    for p in pages:
+        canevas.paste(p, (0, y))
+        y += p.height + ecart
+    buf = BytesIO()
+    canevas.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def generer_docx_devis(entreprise, infos, lignes, totaux, afficher_ttc=True):
+    """Devis en document Word (.docx) modifiable et soigné (None si python-docx absent)."""
+    try:
+        from docx import Document
+        from docx.shared import Pt, RGBColor, Cm, Twips
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.enum.table import WD_TABLE_ALIGNMENT, WD_ALIGN_VERTICAL
+        from docx.oxml.ns import qn
+        from docx.oxml import OxmlElement
+    except ImportError:
+        return None
+
+    NAVY = RGBColor(0x1F, 0x38, 0x64)
+    NAVY_HEX = "1F3864"
+    HEADER_HEX = "2E5B8C"
+    BOX_HEX = "DCE6F1"
+    GRIS = RGBColor(0x60, 0x60, 0x60)
+
+    def _fond(cell, hexa):
+        shd = OxmlElement("w:shd")
+        shd.set(qn("w:val"), "clear"); shd.set(qn("w:color"), "auto"); shd.set(qn("w:fill"), hexa)
+        cell._tc.get_or_add_tcPr().append(shd)
+
+    def _bordures(table, couleur="BFBFBF", sz="4"):
+        tblPr = table._tbl.tblPr
+        b = OxmlElement("w:tblBorders")
+        for cote in ("top", "left", "bottom", "right", "insideH", "insideV"):
+            e = OxmlElement(f"w:{cote}")
+            e.set(qn("w:val"), "single"); e.set(qn("w:sz"), sz)
+            e.set(qn("w:space"), "0"); e.set(qn("w:color"), couleur)
+            b.append(e)
+        tblPr.append(b)
+
+    def _sans_bordures(table):
+        tblPr = table._tbl.tblPr
+        b = OxmlElement("w:tblBorders")
+        for cote in ("top", "left", "bottom", "right", "insideH", "insideV"):
+            e = OxmlElement(f"w:{cote}"); e.set(qn("w:val"), "none")
+            b.append(e)
+        tblPr.append(b)
+
+    def _largeurs(table, cm_list):
+        # Layout FIXE : sans ça, Word ignore les largeurs et élargit le tableau
+        # au-delà de la marge (désignation coupée à gauche, total coupé à droite).
+        table.autofit = False
+        table.allow_autofit = False
+        tblPr = table._tbl.tblPr
+        layout = OxmlElement("w:tblLayout"); layout.set(qn("w:type"), "fixed")
+        tblPr.append(layout)
+        tblW = tblPr.find(qn("w:tblW"))
+        if tblW is None:
+            tblW = OxmlElement("w:tblW"); tblPr.append(tblW)
+        tblW.set(qn("w:type"), "dxa"); tblW.set(qn("w:w"), str(int(sum(cm_list) * 567)))
+        # Marges de cellule resserrées pour que le contenu tienne.
+        cellmar = OxmlElement("w:tblCellMar")
+        for cote, val in (("left", 60), ("right", 60), ("top", 20), ("bottom", 20)):
+            e = OxmlElement(f"w:{cote}"); e.set(qn("w:w"), str(val)); e.set(qn("w:type"), "dxa")
+            cellmar.append(e)
+        tblPr.append(cellmar)
+        for row in table.rows:
+            row.cells[0].width = Cm(cm_list[0])  # force la 1re, les autres suivent
+            for cell, w in zip(row.cells, cm_list):
+                cell.width = Cm(w)
+
+    def _repeter_entete(row):
+        trPr = row._tr.get_or_add_trPr()
+        th = OxmlElement("w:tblHeader"); th.set(qn("w:val"), "true"); trPr.append(th)
+
+    doc = Document()
+    sec = doc.sections[0]
+    sec.top_margin = sec.bottom_margin = Cm(1.5)
+    sec.left_margin = sec.right_margin = Cm(1.5)
+    LARG = 18.0  # largeur imprimable (A4 21 cm - 2 x 1,5 cm)
+    normal = doc.styles["Normal"].font
+    normal.name = "Calibri"; normal.size = Pt(10)
+
+    def designation_runs(paragraphe, texte, cocher=False):
+        if cocher:
+            paragraphe.add_run("☐  ")
+        if _est_html(texte):
+            paragraphe.add_run(_sans_html(texte)); return
+        for t, g, it, u in _runs_mise_en_forme(texte):
+            if not t:
+                continue
+            run = paragraphe.add_run(t)
+            run.bold, run.italic, run.underline = g, it, u
+
+    # ---- Bandeau en-tête : société (gauche) / DEVIS + références (droite) ----
+    entete = doc.add_table(rows=1, cols=2)
+    entete.alignment = WD_TABLE_ALIGNMENT.LEFT
+    _sans_bordures(entete)
+    _largeurs(entete, [11.4, 6.6])
+    gauche = entete.rows[0].cells[0]
+    pg = gauche.paragraphs[0]
+    r = pg.add_run(entreprise.get("raison_sociale") or "Mon entreprise")
+    r.bold = True; r.font.size = Pt(18); r.font.color.rgb = NAVY
+    for champ in [entreprise.get("forme_juridique"), entreprise.get("adresse"),
+                  f"SIRET : {entreprise.get('siret')}" if entreprise.get("siret") else None,
+                  f"TVA : {entreprise.get('tva_intra')}" if entreprise.get("tva_intra") else None]:
+        if champ:
+            for ligne_txt in str(champ).split("\n"):
+                pp = gauche.add_paragraph(); pp.paragraph_format.space_after = Pt(0)
+                rr = pp.add_run(ligne_txt); rr.font.size = Pt(9); rr.font.color.rgb = GRIS
+    droite = entete.rows[0].cells[1]
+    pd_ = droite.paragraphs[0]; pd_.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    rd = pd_.add_run("DEVIS"); rd.bold = True; rd.font.size = Pt(26); rd.font.color.rgb = NAVY
+    for libelle in [f"N° {infos.get('numero', '')}", f"Date d'émission : {infos.get('date', '')}",
+                    (f"Valable jusqu'au : {infos.get('validite')}" if infos.get("validite")
+                     else (f"Validité : {infos.get('validite_jours')} jours"
+                           if infos.get("validite_jours") else None))]:
+        if libelle:
+            pp = droite.add_paragraph(); pp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            pp.paragraph_format.space_after = Pt(0)
+            rr = pp.add_run(libelle); rr.font.size = Pt(9); rr.font.color.rgb = GRIS
+
+    doc.add_paragraph().paragraph_format.space_after = Pt(2)
+
+    # ---- Cadre destinataire ----
+    dest_t = doc.add_table(rows=1, cols=1)
+    dest_t.alignment = WD_TABLE_ALIGNMENT.LEFT
+    _bordures(dest_t, couleur=BOX_HEX, sz="6")
+    _largeurs(dest_t, [LARG])
+    _fond(dest_t.rows[0].cells[0], BOX_HEX)
+    dcell = dest_t.rows[0].cells[0]
+    p0 = dcell.paragraphs[0]; p0.paragraph_format.space_after = Pt(0)
+    r0 = p0.add_run("DESTINATAIRE"); r0.bold = True; r0.italic = True
+    r0.font.size = Pt(9); r0.font.color.rgb = NAVY
+    p1 = dcell.add_paragraph(); p1.paragraph_format.space_after = Pt(0)
+    r1 = p1.add_run(infos.get("client") or "—"); r1.bold = True
+    if infos.get("client_adresse"):
+        pa = dcell.add_paragraph(); pa.paragraph_format.space_after = Pt(0)
+        pa.add_run(str(infos.get("client_adresse"))).font.size = Pt(9)
+
+    if infos.get("objet"):
+        po = doc.add_paragraph()
+        po.add_run("Objet : ").bold = True
+        po.add_run(_texte_brut(infos.get("objet")))
+
+    forfait = bool(infos.get("forfait"))
+    base = [l for l in (lignes or []) if not _est_option(l)]
+    options = [l for l in (lignes or []) if _est_option(l)]
+    COLS = [8.8, 1.5, 1.9, 2.7, 3.1]  # somme = 18,0 cm (zone imprimable)
+
+    def ajouter_tableau(items, option=False):
+        tbl = doc.add_table(rows=1, cols=5)
+        tbl.alignment = WD_TABLE_ALIGNMENT.LEFT
+        _bordures(tbl)
+        _largeurs(tbl, COLS)
+        entetes = ["Désignation", "Qté", "Unité", "PU HT (€)", "Total HT (€)"]
+        for i, titre_col in enumerate(entetes):
+            cell = tbl.rows[0].cells[i]
+            _fond(cell, HEADER_HEX)
+            para = cell.paragraphs[0]
+            para.alignment = WD_ALIGN_PARAGRAPH.LEFT if i == 0 else WD_ALIGN_PARAGRAPH.CENTER
+            run = para.add_run(titre_col); run.bold = True; run.font.size = Pt(9)
+            run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+        _repeter_entete(tbl.rows[0])
+        for lg in items:
+            cells = tbl.add_row().cells
+            for c in cells:
+                c.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+            designation_runs(cells[0].paragraphs[0], lg.get("designation") or "", cocher=option)
+            qte = cells[1].paragraphs[0]; qte.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            qte.add_run(f"{_num(lg.get('quantite')):g}")
+            uni = cells[2].paragraphs[0]; uni.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            uni.add_run(str(lg.get("unite") or ""))
+            montant = montant_ligne(lg) if option else _num(lg.get("montant_ht"))
+            pu = cells[3].paragraphs[0]; pu.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            pu.add_run("" if (forfait and not option) else _eur(lg.get("prix_unitaire")))
+            mt = cells[4].paragraphs[0]; mt.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            mt.add_run("" if (forfait and not option) else _eur(montant))
+            for c in cells:
+                for para in c.paragraphs:
+                    for run in para.runs:
+                        run.font.size = Pt(9)
+
+    ajouter_tableau(base)
+    if options:
+        po = doc.add_paragraph(); po.paragraph_format.space_before = Pt(6)
+        ro = po.add_run("Options en supplément — à cocher si retenues (non comprises dans le total)")
+        ro.bold = True; ro.italic = True; ro.font.size = Pt(9); ro.font.color.rgb = NAVY
+        ajouter_tableau(options, option=True)
+
+    # ---- Bloc totaux (tableau aligné à droite, TOTAL surligné) ----
+    doc.add_paragraph().paragraph_format.space_after = Pt(2)
+    rangs = []
+    if not forfait:
+        rangs.append(("Sous-total HT", totaux.get("sous_total_ht", 0), False, False))
+    if totaux.get("remise_montant"):
+        rangs.append(("Remise", -totaux["remise_montant"], False, False))
+    if afficher_ttc:
+        rangs.append(("Total HT", totaux.get("total_ht", 0), True, False))
+        rangs.append((f"TVA ({_num(totaux.get('tva_pct')):g} %)", totaux.get("montant_tva", 0), False, False))
+        rangs.append(("TOTAL TTC", totaux.get("total_ttc", 0), True, True))
+    else:
+        rangs.append(("TOTAL HT", totaux.get("total_ht", 0), True, True))
+    if totaux.get("options_ht"):
+        rangs.append(("Total HT avec options", totaux.get("total_ht_avec_options", 0), True, False))
+        if afficher_ttc:
+            rangs.append(("TOTAL TTC avec options", totaux.get("total_ttc_avec_options", 0), True, False))
+
+    tt = doc.add_table(rows=0, cols=2)
+    tt.alignment = WD_TABLE_ALIGNMENT.RIGHT
+    _sans_bordures(tt)
+    _largeurs(tt, [5.2, 3.6])
+    for label, valeur, gras, surligne in rangs:
+        cells = tt.add_row().cells
+        pl = cells[0].paragraphs[0]; pl.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        pl.paragraph_format.space_after = Pt(1)
+        rl = pl.add_run(label); rl.bold = gras
+        pv = cells[1].paragraphs[0]; pv.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        pv.paragraph_format.space_after = Pt(1)
+        rv = pv.add_run(_eur(valeur)); rv.bold = gras
+        if surligne:
+            _fond(cells[0], NAVY_HEX); _fond(cells[1], NAVY_HEX)
+            rl.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF); rl.font.size = Pt(12)
+            rv.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF); rv.font.size = Pt(12)
+
+    # ---- Remarques ----
+    mentions = infos.get("mentions") or infos.get("remarques")
+    if mentions:
+        pm = doc.add_paragraph(); pm.paragraph_format.space_before = Pt(8)
+        pm.add_run("Remarques").bold = True
+        doc.add_paragraph(_sans_html(mentions) if _est_html(mentions) else _texte_brut(mentions))
+
+    # ---- Bon pour accord ----
+    bpa = doc.add_table(rows=1, cols=1)
+    _bordures(bpa, couleur="BFBFBF", sz="4")
+    bcell = bpa.rows[0].cells[0]
+    pb = bcell.paragraphs[0]; pb.paragraph_format.space_after = Pt(2)
+    pb.add_run("BON POUR ACCORD").bold = True
+    pi = bcell.add_paragraph(); pi.paragraph_format.space_after = Pt(2)
+    ri = pi.add_run("Daté, signé et précédé de la mention manuscrite : "
+                    "« Devis reçu avant l'exécution des travaux, bon pour accord »")
+    ri.italic = True; ri.font.size = Pt(9); ri.font.color.rgb = GRIS
+    bcell.add_paragraph("Date :").paragraph_format.space_after = Pt(2)
+    bcell.add_paragraph("Signature du client :")
+
+    # ---- Mentions légales ----
+    pml = doc.add_paragraph(); pml.paragraph_format.space_before = Pt(8)
+    rml = pml.add_run("Devis gratuit, établi avant tout commencement des travaux.")
+    rml.font.size = Pt(8); rml.font.color.rgb = GRIS
+
+    buf = BytesIO()
+    doc.save(buf)
+    return buf.getvalue()
+
+
+def generer_zip_tous_devis(entreprise, saved, suivi_vue):
+    """Archive ZIP de TOUS les devis : le tableau de suivi (Excel) à la racine,
+    puis un dossier par devis contenant son Excel et son Word."""
+    import zipfile
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("Suivi des devis.xlsx", generer_excel_suivi(entreprise, suivi_vue))
+        for _, rec in saved.iterrows():
+            numero = _texte(rec.get("numero")) or "devis"
+            try:
+                lignes = json.loads(rec["lignes_json"]) if rec.get("lignes_json") else []
+            except Exception:
+                lignes = []
+            forfait = _num(rec.get("montant_forfait"))
+            totaux = calculer_totaux(lignes, rec.get("marge_pct"), rec.get("tva_pct"),
+                                     rec.get("remise_type"), rec.get("remise_valeur"),
+                                     forfait=forfait if forfait > 0 else None)
+            infos = {"numero": numero, "client": _texte(rec.get("client_nom")),
+                     "client_adresse": _texte(rec.get("client_adresse")),
+                     "date": _texte(rec.get("date_devis")),
+                     "validite_jours": entreprise.get("validite_jours"),
+                     "date_debut": _texte(rec.get("date_debut")), "duree": _texte(rec.get("duree")),
+                     "mentions": _texte(rec.get("mentions")),
+                     "options": _texte(rec.get("options_variantes")),
+                     "forfait": "oui" if forfait > 0 else ""}
+            mef = surcharge_mise_en_forme(rec.get("mise_en_forme")) or {}
+            ttc = mef.get("afficher_ttc", True)
+            nom = f"{numero} - {infos['client']}".strip(" -")
+            dossier = re.sub(r'[\\/:*?"<>|]', " ", nom).strip() or numero
+            z.writestr(f"{dossier}/{numero}.xlsx",
+                       generer_excel_devis(entreprise, infos, lignes, totaux, afficher_ttc=ttc))
+            docx = generer_docx_devis(entreprise, infos, lignes, totaux, afficher_ttc=ttc)
+            if docx:
+                z.writestr(f"{dossier}/{numero}.docx", docx)
     return buf.getvalue()
 
 
@@ -1265,8 +1719,15 @@ def _joindre(*morceaux, sep="  ·  ") -> str:
     return sep.join(m for m in morceaux if m)
 
 
+# Passe à True dès qu'un PDF a chargé la police Unicode (DejaVu) : on garde alors
+# les symboles (€, →, ✓, …) tels quels. Sinon, repli latin-1 (ancien comportement).
+_PDF_UNICODE = False
+
+
 def _txt(s):
     s = str(s)
+    if _PDF_UNICODE:
+        return s
     for a, b in {"€": "EUR", "œ": "oe", "Œ": "OE", "’": "'", "–": "-",
                  "—": "-", "•": "-", "…": "..."}.items():
         s = s.replace(a, b)
@@ -1310,6 +1771,18 @@ class _PDFDevis(FPDF):
 
     def __init__(self, ent, infos, mef, document="devis"):
         super().__init__(format="A4")
+        global _PDF_UNICODE
+        self.police_nom = "Helvetica"
+        try:
+            _pol = Path(__file__).resolve().parent / "fonts"
+            self.add_font("DejaVu", "", str(_pol / "DejaVuSans.ttf"))
+            self.add_font("DejaVu", "B", str(_pol / "DejaVuSans-Bold.ttf"))
+            self.add_font("DejaVu", "I", str(_pol / "DejaVuSans-Oblique.ttf"))
+            self.add_font("DejaVu", "BI", str(_pol / "DejaVuSans-BoldOblique.ttf"))
+            self.police_nom = "DejaVu"
+        except Exception:
+            self.police_nom = "Helvetica"
+        _PDF_UNICODE = (self.police_nom == "DejaVu")
         self.ent, self.infos, self.mef = ent, infos, mef
         self.document = document            # "devis" ou "facture"
         self.forfait = bool(infos.get("forfait"))   # prix global : cases prix/ligne vides
@@ -1320,10 +1793,12 @@ class _PDFDevis(FPDF):
         self.set_auto_page_break(True, margin=22)
 
     def police(self, style, taille):
-        self.set_font("Helvetica", style, taille * self.style["echelle"])
+        self.set_font(self.police_nom, style, taille * self.style["echelle"])
 
     def euro(self, x) -> str:
-        return f"{_num(x):,.2f}".replace(",", " ").replace(".", ",") + f" {self.mef['devise']}"
+        dev = self.mef.get("devise", "EUR")
+        aff = "EUR(€)" if dev == "EUR" and self.police_nom == "DejaVu" else dev
+        return f"{_num(x):,.2f}".replace(",", " ").replace(".", ",") + f" {aff}"
 
     def filet(self, y, couleur=GRIS_FILET, epaisseur=0.3, x=None, largeur=LARGEUR_UTILE):
         x = self.l_margin if x is None else x
@@ -1358,7 +1833,7 @@ class _PDFDevis(FPDF):
         e = self.ent
         self.filet(self.h - 15)
         self.set_xy(self.l_margin, self.h - 13.5)
-        self.set_font("Helvetica", "", 6.5)
+        self.set_font(self.police_nom, "", 6.5)
         self.set_text_color(*GRIS_TEXTE)
         ident = _joindre(e.get("raison_sociale"),
                          f"SIRET {e['siret']}" if e.get("siret") else "",
@@ -1379,6 +1854,112 @@ def _bloc_texte(pdf, x, largeur, texte, taille, style="", couleur=(0, 0, 0), int
     pdf.set_x(x)
     pdf.multi_cell(largeur, (interligne or taille * 0.45) * pdf.style["echelle"], _txt(texte),
                    align="L", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_text_color(0, 0, 0)
+
+
+_QSIZE = {"ql-size-small": "7", "ql-size-large": "13", "ql-size-huge": "18"}
+_QALIGN = {"ql-align-center": "center", "ql-align-right": "right", "ql-align-justify": "justify"}
+
+
+def _rgbhex(style):
+    m = re.search(r'color:\s*rgb\((\d+),\s*(\d+),\s*(\d+)\)', style or "")
+    if m:
+        return "#%02x%02x%02x" % (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    m = re.search(r'color:\s*(#[0-9a-fA-F]{6})', style or "")
+    return m.group(1) if m else None
+
+
+class _QuillVersPdf(HTMLParser):
+    """HTML de l'éditeur riche (Quill) -> HTML compris par fpdf2 write_html
+    (couleur <font color>, taille <font size>, listes <ul>/<ol>, alignement <p align>)."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out, self.spans, self.list_type = [], [], []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "span":
+            if "ql-ui" in (a.get("class", "") or ""):
+                self.spans.append(False)
+                return
+            color = _rgbhex(a.get("style", ""))
+            size = next((_QSIZE[c] for c in (a.get("class", "") or "").split() if c in _QSIZE), None)
+            if color or size:
+                p = (' color="%s"' % color if color else "") + (' size="%s"' % size if size else "")
+                self.out.append("<font%s>" % p)
+                self.spans.append(True)
+            else:
+                self.spans.append(False)
+        elif tag in ("ol", "ul"):
+            self.list_type.append(tag)
+            self.out.append("<%s>" % tag)
+        elif tag == "li":
+            dl = a.get("data-list")
+            want = "ul" if dl == "bullet" else ("ol" if dl == "ordered"
+                                                else (self.list_type[-1] if self.list_type else "ul"))
+            if self.list_type and self.out and self.out[-1] in ("<ol>", "<ul>") \
+                    and self.out[-1] != "<%s>" % want:
+                self.out[-1] = "<%s>" % want
+                self.list_type[-1] = want
+            self.out.append("<li>")
+        elif tag == "p":
+            al = next((_QALIGN[c] for c in (a.get("class", "") or "").split() if c in _QALIGN), None)
+            self.out.append('<p align="%s">' % al if al else "<p>")
+        elif tag in ("strong", "b", "em", "i", "u", "br"):
+            self.out.append("<%s>" % tag)
+
+    def handle_endtag(self, tag):
+        if tag == "span":
+            if self.spans and self.spans.pop():
+                self.out.append("</font>")
+        elif tag in ("ol", "ul"):
+            t = self.list_type.pop() if self.list_type else tag
+            self.out.append("</%s>" % t)
+        elif tag in ("li", "p", "strong", "b", "em", "i", "u"):
+            self.out.append("</%s>" % tag)
+
+    def handle_data(self, data):
+        import html as _h
+        self.out.append(_h.escape(data))
+
+
+def _quill_to_pdf_html(html_str) -> str:
+    p = _QuillVersPdf()
+    p.feed(html_str or "")
+    return "".join(p.out)
+
+
+def _est_html(s) -> bool:
+    return bool(s) and ("<" in str(s) and ">" in str(s))
+
+
+def _sans_html(s) -> str:
+    return re.sub(r"<[^>]+>", "", str(s or "")).strip()
+
+
+def _bloc_html(pdf, x, largeur, contenu, taille, couleur=(0, 0, 0)):
+    """Rend un bloc de texte riche (HTML de l'éditeur) via write_html, contraint à la
+    colonne [x, x+largeur]. Accepte aussi du texte simple (ancien format)."""
+    if not contenu:
+        return
+    pdf.police("", taille)
+    pdf.set_text_color(*couleur)
+    lm, rm, y = pdf.l_margin, pdf.r_margin, pdf.get_y()
+    pdf.set_left_margin(x)
+    pdf.set_right_margin(pdf.w - (x + largeur))
+    pdf.set_xy(x, y)
+    try:
+        if _est_html(contenu):
+            pdf.write_html(_quill_to_pdf_html(contenu))
+        else:
+            pdf.multi_cell(largeur, taille * 0.5, _txt(contenu), align="L",
+                           new_x="LMARGIN", new_y="NEXT")
+    except Exception:
+        pdf.set_xy(x, y)
+        pdf.multi_cell(largeur, taille * 0.5, _txt(_sans_html(contenu)), align="L",
+                       new_x="LMARGIN", new_y="NEXT")
+    pdf.set_left_margin(lm)
+    pdf.set_right_margin(rm)
     pdf.set_text_color(0, 0, 0)
 
 
@@ -1876,7 +2457,7 @@ def _bloc_final(pdf, infos, totaux):
         pdf.set_xy(x, haut)
         pdf.police("B", 9)
         pdf.cell(88, 5, "Remarques", new_x="LMARGIN", new_y="NEXT")
-        _bloc_texte(pdf, x, 88, remarques, 8.5, interligne=4)
+        _bloc_html(pdf, x, 88, remarques, 8.5)
         y_gauche = pdf.get_y() + 3
     bas_gauche = _bon_pour_accord(pdf, x, y_gauche) if section_accord else y_gauche
 
@@ -2385,7 +2966,7 @@ def _apercu_png(ent_json, mef_json, devis_json, signature_logo):
     d = json.loads(devis_json)
     pdf = generer_pdf_devis(json.loads(ent_json), d["infos"], d["lignes"], d["totaux"],
                             mise_en_forme=json.loads(mef_json))
-    image = pdfium.PdfDocument(pdf)[0].render(scale=1.3).to_pil()
+    image = pdfium.PdfDocument(pdf)[0].render(scale=3.0).to_pil()
     buf = BytesIO()
     image.save(buf, format="PNG")
     return buf.getvalue()
@@ -2447,6 +3028,33 @@ def afficher_apercu(ent, mef, infos=None, lignes=None, totaux=None):
         st.image(png, caption="Aperçu — page 1", width="stretch")
     else:
         st.info("Aperçu indisponible : installe le module pypdfium2 (requirements.txt).")
+
+
+def _boutons_export(ent, infos, lignes, totaux, mef, numero, prefixe):
+    """Boutons de téléchargement du devis (Excel / Word / CSV / image) de l'expander « Autres exports »."""
+    ttc = mef.get("afficher_ttc", True)
+    c1, c2 = st.columns(2)
+    c1.download_button("📊 Excel (.xlsx)",
+                       generer_excel_devis(ent, infos, lignes, totaux, afficher_ttc=ttc),
+                       f"{numero}.xlsx",
+                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       use_container_width=True, key=f"{prefixe}_excel")
+    docx = generer_docx_devis(ent, infos, lignes, totaux, afficher_ttc=ttc)
+    c2.download_button("📝 Word (.docx)", docx or b"", f"{numero}.docx",
+                       "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                       use_container_width=True, disabled=not docx, key=f"{prefixe}_word")
+    c3, c4 = st.columns(2)
+    c3.download_button("🧾 Données (CSV)",
+                       generer_csv_devis(ent, infos, lignes, totaux, afficher_ttc=ttc),
+                       f"{numero}.csv", "text/csv",
+                       use_container_width=True, key=f"{prefixe}_csv")
+    png = generer_png_devis(ent, infos, lignes, totaux, mise_en_forme=mef)
+    c4.download_button("🖼️ Image (.png)", png or b"", f"{numero}.png", "image/png",
+                       use_container_width=True, disabled=not png, key=f"{prefixe}_png")
+    if not docx:
+        st.caption("Export Word indisponible ici : ajoute « python-docx » à requirements.txt.")
+    if not png:
+        st.caption("Export image indisponible ici : installe « pypdfium2 ».")
 
 
 def panneau_mise_en_forme(base: dict, cle: str) -> dict:
@@ -2643,6 +3251,21 @@ def _fermer_edition(message=None):
     st.rerun()  # rerun complet = fermeture du dialog
 
 
+def _cb_sans_mo_edition():
+    """Modifier : bascule « fourniture seule » — recalcule le prix unitaire des lignes
+    venues de la bibliothèque (celles qui portent une main-d'œuvre)."""
+    etat = st.session_state.get("ed_etat")
+    if not etat:
+        return
+    sans_mo = st.session_state.get("ed_sans_mo", False)
+    df = etat["df"].copy()
+    fourn = pd.to_numeric(df["prix_fourniture"], errors="coerce").fillna(0.0)
+    mo = pd.to_numeric(df["mo_unit"], errors="coerce").fillna(0.0)
+    masque = mo != 0
+    df.loc[masque, "prix_unitaire"] = fourn[masque] + (0.0 if sans_mo else mo[masque])
+    _figer_edition(etat, df)
+
+
 @st.dialog("✏️ Modifier le devis", width="large")
 def dialog_modifier_devis(numero, taux_horaire):
     etat = st.session_state.get("ed_etat")
@@ -2689,26 +3312,13 @@ def dialog_modifier_devis(numero, taux_horaire):
                    "remplacée par 20 %, vérifie avant d'enregistrer.")
 
     # ---- En-tête ----
-    c1, c2, c3 = st.columns([2, 1, 1])
+    c1, c2 = st.columns([2, 1])
     client_nom = c1.text_input("Client", key="ed_client_nom")
     date_devis = c2.date_input("Date", key="ed_date", format="DD/MM/YYYY")
-    tva_pct = c3.selectbox("TVA", TVA_AUTORISEES, key="ed_tva", format_func=lambda v: f"{v:g} %")
     client_adresse = st.text_area("Adresse du client", key="ed_client_adresse", height=68)
     c4, c5 = st.columns(2)
     date_debut = c4.text_input("Début des travaux", key="ed_date_debut")
     duree = c5.text_input("Durée estimée", key="ed_duree")
-    c6, c7, c8 = st.columns(3)
-    marge_pct = c6.number_input("Marge (%)", min_value=0.0, step=1.0, key="ed_marge")
-    remise_type = c7.radio("Remise globale en", ["%", "€"], horizontal=True, key="ed_remise_type")
-    remise_valeur = c8.number_input(f"Remise ({remise_type})", min_value=0.0, step=1.0,
-                                    key="ed_remise_valeur")
-    mentions = st.text_area("Mentions libres (imprimées sur le PDF)", key="ed_mentions", height=68)
-    st.checkbox("Montant forfaitaire global (un seul prix, sans prix par ligne)", key="ed_forfait",
-                help="Les lignes décrivent les prestations sans prix unitaire ; le montant total HT "
-                     "saisi devient le total du devis (P.U. et totaux par ligne masqués sur le PDF).")
-    if st.session_state.get("ed_forfait"):
-        st.number_input("Montant total HT du devis (€)", min_value=0.0, step=10.0,
-                        key="ed_forfait_montant")
 
     # ---- Lignes ----
     st.markdown("**Lignes du devis**")
@@ -2759,33 +3369,13 @@ def dialog_modifier_devis(numero, taux_horaire):
                 fourn = _num(o.get("prix_fourniture"))
                 mo = prix_mo(_num(o.get("temps_mo")), _num(o.get("nb_poseurs")),
                              _num(o.get("taux_horaire")) or taux_horaire)
+                sans_mo = st.session_state.get("ed_sans_mo", False)
                 nouvelle = {"ordre": _num(edite["ordre"].max()) + 1, "groupe": "",
                             "designation": _texte(o.get("designation")), "unite": _texte(o.get("unite")),
-                            "quantite": qte, "prix_unitaire": fourn + mo, "prix_fourniture": fourn,
-                            "mo_unit": mo, "mo_active": True}
+                            "quantite": qte, "prix_unitaire": fourn + (0 if sans_mo else mo),
+                            "prix_fourniture": fourn, "mo_unit": mo, "mo_active": True}
                 _figer_edition(etat, pd.concat([edite, pd.DataFrame([nouvelle])], ignore_index=True))
                 st.rerun(scope="fragment")
-
-    with st.expander("📋 Coller des lignes depuis Excel"):
-        st.caption("Dans Excel, sélectionne tes lignes (colonnes **Désignation, Qté, Unité, PU HT**) "
-                   "et copie-les (Ctrl+C), puis colle-les ici (Ctrl+V). La désignation seule suffit.")
-        gen = etat.get("colle_gen", 0)
-        colle = st.text_area("Colle ici (Ctrl+V)", key=f"ed_colle_{etat['jeton']}_{gen}", height=120,
-                             placeholder="Pose PAC air/eau ; 1 ; ens ; 9000\nDépose chaudière ; 1 ; u ; 500")
-        if st.button("➕ Ajouter ces lignes", key=f"ed_colle_btn_{etat['jeton']}_{gen}"):
-            nouvelles = lignes_depuis_colle(colle)
-            if nouvelles:
-                maxordre = _num(edite["ordre"].max()) if len(edite) else 0.0
-                rows = [{"ordre": maxordre + i, "option": False, "groupe": "",
-                         "designation": lg["designation"], "unite": lg["unite"],
-                         "quantite": lg["quantite"], "prix_unitaire": lg["prix_unitaire"],
-                         "prix_fourniture": lg["prix_unitaire"], "mo_unit": 0.0, "mo_active": False}
-                        for i, lg in enumerate(nouvelles, start=1)]
-                etat["colle_gen"] = gen + 1
-                _figer_edition(etat, pd.concat([edite, pd.DataFrame(rows)], ignore_index=True))
-                st.rerun(scope="fragment")
-            else:
-                st.warning("Rien à ajouter : colle au moins une désignation.")
 
     maj = editeur_mise_en_forme_ligne(
         [(i, edite.iloc[i]["designation"]) for i in range(len(edite))], "ed")
@@ -2795,6 +3385,34 @@ def dialog_modifier_devis(numero, taux_horaire):
             edite.iloc[idx, edite.columns.get_loc("designation")] = desig
             _figer_edition(etat, edite)
             st.rerun(scope="fragment")
+
+    # ---- Remarques (apparaissent sous le tableau sur le PDF) ----
+    st.markdown("##### 📝 Remarques sur le devis")
+    st.caption("Texte libre imprimé sous le tableau, en bas du devis (couleur, taille, listes, alignement).")
+    mentions = _editeur_bloc("Remarques — apparaissent sous le tableau sur le PDF",
+                             st.session_state.get("ed_mentions", ""), "ed_mentions_rich")
+
+    # ---- Options (TVA, marge, remise, main-d'œuvre, présentation) ----
+    ent = charger_entreprise()
+    with st.expander("⚙️ Options : TVA, marge, remise, main-d'œuvre, présentation"):
+        o1, o2, o3, o4 = st.columns(4)
+        tva_pct = o1.selectbox("TVA", TVA_AUTORISEES, format_func=lambda v: f"{v:g} %", key="ed_tva")
+        marge_pct = o2.number_input("Marge (%)", min_value=0.0, step=1.0, key="ed_marge")
+        remise_type = o3.radio("Remise en", ["%", "€"], horizontal=True, key="ed_remise_type")
+        remise_valeur = o4.number_input(f"Remise ({remise_type})", min_value=0.0, step=1.0,
+                                        key="ed_remise_valeur")
+        st.checkbox("Fourniture seule (sans main-d'œuvre)", key="ed_sans_mo",
+                    on_change=_cb_sans_mo_edition,
+                    help="Recalcule le prix des lignes venues de la bibliothèque, avec ou sans pose.")
+        st.checkbox("Montant forfaitaire global (un seul prix, sans prix par ligne)", key="ed_forfait",
+                    help="Les lignes décrivent les prestations sans prix unitaire ; le montant total HT "
+                         "saisi devient le total du devis (P.U. et totaux par ligne masqués sur le PDF).")
+        if st.session_state.get("ed_forfait"):
+            st.number_input("Montant total HT du devis (€)", min_value=0.0, step=10.0,
+                            key="ed_forfait_montant")
+        st.markdown("**Présentation du devis**")
+        mef_devis, surcharge_devis, options_devis = choix_mise_en_forme_devis(
+            mise_en_forme_entreprise(ent), etat["mef"], f"ed_mef_{etat['jeton']}", etat["options"])
 
     # ---- Validation + recalcul en direct ----
     lignes, erreurs = lignes_depuis_editeur(edite)
@@ -2836,11 +3454,6 @@ def dialog_modifier_devis(numero, taux_horaire):
                    f"Total HT avec toutes les options : {eur(totaux['total_ht_avec_options'])} · "
                    f"Total TTC avec options : {eur(totaux['total_ttc_avec_options'])}")
 
-    # ---- Mise en forme propre à ce devis ----
-    ent = charger_entreprise()
-    with st.expander("🎨 Mise en forme de ce devis"):
-        mef_devis, surcharge_devis, options_devis = choix_mise_en_forme_devis(
-            mise_en_forme_entreprise(ent), etat["mef"], f"ed_mef_{etat['jeton']}", etat["options"])
 
     # ---- Actions ----
     bloque = bool(erreurs) or etat["lignes_illisibles"]
@@ -2885,6 +3498,15 @@ def dialog_modifier_devis(numero, taux_horaire):
                        disabled=bloque or not pdf_bytes, use_container_width=True, key="ed_pdf")
     if a4.button("✖️ Annuler", use_container_width=True):
         _fermer_edition()
+
+    voir = st.toggle("👁️ Voir l'aperçu", key="ed_apercu", disabled=bloque)
+    if bloque:
+        st.caption("Corrige les lignes signalées pour débloquer l'aperçu et les exports.")
+    if voir and not bloque:
+        afficher_apercu(ent, mef_devis, infos, lignes, totaux)
+    if not bloque:
+        with st.expander("Autres exports"):
+            _boutons_export(ent, infos, lignes, totaux, mef_devis, numero, "ed")
 
 
 # ----------------------------------------------------------------------------
@@ -2966,7 +3588,8 @@ def postes_frequents(biblio, devis, favoris, n=NB_POSTES_FREQUENTS) -> list:
 
 
 TAUX_HORAIRE_DEFAUT = 45.0
-_CLES_NON_CONSERVEES = ("nd_fav_", "nd_x_", "nd_pdf", "nd_excel", "nd_recherche",
+_CLES_NON_CONSERVEES = ("nd_fav_", "nd_x_", "nd_pdf", "nd_excel", "nd_csv", "nd_png",
+                        "nd_word", "nd_recherche",
                         "nd_favoris_sel", "nd_grille_", "nd_fmt_", "nd_colle")
 
 
@@ -2977,7 +3600,7 @@ def _conserver_saisie():
         c = str(cle)
         # Les boutons (galerie de modeles : cles `*_pick_*`) n'acceptent pas qu'on
         # reecrive leur valeur via session_state -> StreamlitValueAssignmentNotAllowedError.
-        if "_pick_" in c:
+        if "_pick_" in c or "_rich" in c or "_quill" in c:
             continue
         if c.startswith(("nd_", "f_")) and not c.startswith(_CLES_NON_CONSERVEES):
             try:
@@ -3168,24 +3791,24 @@ def grille_lignes_devis(lignes) -> list:
 
 
 def _carte_format(texte):
-    """Texte balisé -> (texte brut sans marqueurs, liste (gras, souligné) par caractère)."""
+    """Texte balisé -> (texte brut sans marqueurs, liste (gras, italique, souligné) par caractère)."""
     plain, carte = [], []
-    for seg, g, u in _runs_mise_en_forme(texte):
+    for seg, g, it, u in _runs_mise_en_forme(texte):
         for ch in seg:
             plain.append(ch)
-            carte.append((g, u))
+            carte.append((g, it, u))
     return "".join(plain), carte
 
 
-def _mots_vers_balise(plain, mots, gras_idx, soul_idx):
-    """Reconstruit le texte balisé : chaque mot choisi est entouré de ** / -- ,
+def _mots_vers_balise(plain, mots, gras_idx, ital_idx, soul_idx):
+    """Reconstruit le texte balisé : chaque mot choisi est entouré de ** / __ / -- ,
     les espaces d'origine sont conservés."""
     res, pos = [], 0
     for i, m in enumerate(mots):
         res.append(plain[pos:m.start()])
-        g, u = i in gras_idx, i in soul_idx
-        ouv = ("**" if g else "") + ("--" if u else "")
-        fer = ("--" if u else "") + ("**" if g else "")
+        g, it, u = i in gras_idx, i in ital_idx, i in soul_idx
+        ouv = ("**" if g else "") + ("__" if it else "") + ("--" if u else "")
+        fer = ("--" if u else "") + ("__" if it else "") + ("**" if g else "")
         res.append(ouv + m.group() + fer)
         pos = m.end()
     res.append(plain[pos:])
@@ -3193,18 +3816,20 @@ def _mots_vers_balise(plain, mots, gras_idx, soul_idx):
 
 
 def _editeur_clic_ligne(cid, courant, prefixe):
-    """Fenêtre d'écriture fiable (sans module externe) : on tape / modifie le texte dans
-    une vraie zone de saisie, puis on coche les mots à mettre en gras / souligné. Rendu
+    """Éditeur fiable (sans composant externe) : on tape / modifie le texte dans une vraie
+    zone de saisie, puis on coche les mots à mettre en gras / italique / souligné. Rendu
     identique sur le PDF et l'Excel. Retourne (cid, nouveau_texte) si changement, sinon None."""
     plain, carte = _carte_format(courant)
     emp = hashlib.md5(f"{cid}|{courant}".encode("utf-8")).hexdigest()[:8]
-    st.caption("Écris ou modifie le texte dans la fenêtre blanche, puis coche les mots à "
-               "mettre en **gras** et/ou à souligner. La ligne se met à jour toute seule, "
+    st.caption("Écris ou modifie le texte dans la fenêtre, puis coche les mots à mettre en "
+               "**gras**, italique et/ou à souligner. La ligne se met à jour toute seule, "
                "et le rendu part sur le PDF et l'export Excel.")
     cle_txt = f"{prefixe}_fmt_txt_{emp}"
     if cle_txt not in st.session_state:
         st.session_state[cle_txt] = plain
     txt = st.text_area("Texte de la ligne", key=cle_txt, height=90)
+    st.caption("Symboles — clique l'icône de copie, puis colle dans le texte :")
+    st.code("Ø   ²   ³   °   ±   ×   ½   ¾   ¼   µ   ·", language=None)
     mots = list(re.finditer(r"\S+", txt or ""))
     if not mots:
         st.caption("Écris au moins un mot pour pouvoir le mettre en forme.")
@@ -3214,8 +3839,8 @@ def _editeur_clic_ligne(cid, courant, prefixe):
     def _lib_mot(i):
         return mots[i].group()
 
-    # Valeurs par défaut (gras / souligné) reprises du texte d'origine, tant qu'il est inchangé.
-    gras_def, soul_def = [], []
+    # Valeurs par défaut (gras / italique / souligné) reprises du texte d'origine, tant qu'inchangé.
+    gras_def, ital_def, soul_def = [], [], []
     if (txt or "") == plain:
         for i, m in enumerate(mots):
             d = m.start()
@@ -3223,30 +3848,114 @@ def _editeur_clic_ligne(cid, courant, prefixe):
                 if carte[d][0]:
                     gras_def.append(i)
                 if carte[d][1]:
+                    ital_def.append(i)
+                if carte[d][2]:
                     soul_def.append(i)
     choix = st.pills if hasattr(st, "pills") else None
     if choix is not None:
         gras = choix("Mots en gras", opts, selection_mode="multi", default=gras_def,
                      format_func=_lib_mot, key=f"{prefixe}_fmt_g_{emp}")
+        ital = choix("Mots en italique", opts, selection_mode="multi", default=ital_def,
+                     format_func=_lib_mot, key=f"{prefixe}_fmt_i_{emp}")
         soul = choix("Mots soulignés", opts, selection_mode="multi", default=soul_def,
                      format_func=_lib_mot, key=f"{prefixe}_fmt_u_{emp}")
     else:
         gras = st.multiselect("Mots en gras", opts, default=gras_def,
                               format_func=_lib_mot, key=f"{prefixe}_fmt_g_{emp}")
+        ital = st.multiselect("Mots en italique", opts, default=ital_def,
+                              format_func=_lib_mot, key=f"{prefixe}_fmt_i_{emp}")
         soul = st.multiselect("Mots soulignés", opts, default=soul_def,
                               format_func=_lib_mot, key=f"{prefixe}_fmt_u_{emp}")
-    nouveau = _mots_vers_balise(txt, mots, set(gras or []), set(soul or []))
+    nouveau = _mots_vers_balise(txt, mots, set(gras or []), set(ital or []), set(soul or []))
     st.markdown("Aperçu : " + (_markers_to_html(nouveau) or "—"), unsafe_allow_html=True)
     return (cid, nouveau) if nouveau != courant else None
 
 
+def _editeur_quill_ligne(cid, courant, prefixe):
+    """Barre d'outils façon Word (gras / italique / souligné) via Quill. Le contenu tapé est
+    conservé en session (correctif du défaut qui réinitialisait l'éditeur à chaque frappe),
+    et converti en marqueurs **/__/-- au clic sur « Appliquer » pour un rendu identique sur le
+    PDF et l'Excel. Retourne (cid, texte) au clic, sinon None."""
+    emp = hashlib.md5(f"{cid}|{courant}".encode("utf-8")).hexdigest()[:8]
+    kh = f"{prefixe}_qhtml_{emp}"
+    if kh not in st.session_state:
+        st.session_state[kh] = _markers_to_html(courant)
+    st.caption("Sélectionne du texte et clique Gras / Italique / Souligné (barre ci-dessous), "
+               "puis « Appliquer à la ligne ».")
+    out = st_quill(value=st.session_state[kh], html=True,
+                   toolbar=[["bold", "italic", "underline"]],
+                   key=f"{prefixe}_quill_{emp}")
+    if out is not None:
+        st.session_state[kh] = out          # garde la frappe entre deux reruns
+    # --- Symboles : 1 clic (courants) + sélection multiple (le reste) ---
+    import html as _hesc
+
+    def _ajouter_symbole(sym):
+        cur = st.session_state.get(kh, "") or ""
+        frag = _hesc.escape(sym)
+        st.session_state[kh] = (cur[:-4] + frag + "</p>") if cur.endswith("</p>") else (cur + frag)
+
+    st.caption("Symboles — 1 clic pour l'ajouter (à la fin du texte) :")
+    courants = ["Ø", "m²", "m³", "°", "°C", "€", "±", "×", "‰", "→"]
+    cols = st.columns(len(courants))
+    for _k, _sym in enumerate(courants):
+        if cols[_k].button(_sym, key=f"{prefixe}_symc_{emp}_{_k}", use_container_width=True):
+            _ajouter_symbole(_sym)
+            st.rerun()
+    with st.expander("➕ Plus de symboles"):
+        tous = ["½", "¾", "¼", "⅓", "⅔", "⅛", "¹", "²", "³", "µ", "Ω", "π", "Δ", "∅", "≈", "≤",
+                "≥", "≠", "√", "∞", "•", "·", "…", "–", "—", "«", "»", "“", "”", "‘", "’", "$",
+                "£", "¥", "©", "®", "™", "✓", "✗", "★", "☆", "↑", "↓", "←", "→", "⇒", "№",
+                "°", "±", "×", "÷", "‰", "∑"]
+        sel = st.multiselect("Choisis un ou plusieurs symboles", tous, key=f"{prefixe}_symsel_{emp}")
+        if st.button("➕ Insérer la sélection", key=f"{prefixe}_symins_{emp}") and sel:
+            for _s in sel:
+                _ajouter_symbole(_s)
+            st.rerun()
+    nouveau = _html_to_markers(st.session_state[kh])
+    st.markdown("Aperçu : " + (_markers_to_html(nouveau) or "—"), unsafe_allow_html=True)
+    if st.button("✅ Appliquer à la ligne", key=f"{prefixe}_quill_apply_{emp}",
+                 use_container_width=True):
+        st.session_state.pop(kh, None)       # repart propre au prochain passage
+        return (cid, nouveau) if nouveau != courant else None
+    return None
+
+
+def _editeur_wysiwyg_ligne(cid, courant, prefixe):
+    """Éditeur « maison » façon Word : barre gras / italique / souligné + symboles insérés
+    à l'endroit du curseur (composant Streamlit). Converti en marqueurs **/__/-- au clic
+    sur « Appliquer ». Retourne (cid, texte) ou None."""
+    emp = hashlib.md5(f"{cid}|{courant}".encode("utf-8")).hexdigest()[:8]
+    st.caption("Sélectionne du texte puis Gras / Italique / Souligné. Place ton curseur et "
+               "clique un symbole : il s'insère là. Puis « Appliquer à la ligne ».")
+    base = _markers_to_html(courant)
+    html = _rich_component(value=base, key=f"{prefixe}_rich_{emp}", default=base)
+    nouveau = _html_to_markers(html) if html else courant
+    st.markdown("Aperçu : " + (_markers_to_html(nouveau) or "—"), unsafe_allow_html=True)
+    if st.button("✅ Appliquer à la ligne", key=f"{prefixe}_rich_apply_{emp}",
+                 use_container_width=True):
+        return (cid, nouveau) if nouveau != courant else None
+    return None
+
+
+def _editeur_bloc(legende, courant_html, cle):
+    """Champ de texte libre avec l'éditeur riche complet (gras/italique/souligné, couleur,
+    taille, listes, alignement, symboles). Retourne le HTML saisi. Repli sur une zone de
+    texte simple si le composant n'est pas disponible."""
+    st.caption(legende)
+    if _rich_component is not None:
+        val = _rich_component(value=courant_html or "", full=True, key=cle,
+                              default=courant_html or "")
+        return val if val is not None else (courant_html or "")
+    return st.text_area(legende, value=_sans_html(courant_html), key=cle + "_ta", height=80)
+
+
 def editeur_mise_en_forme_ligne(designations, prefixe):
-    """Mise en forme d'UNE désignation : vraie fenêtre d'écriture (zone de saisie) où
-    l'on tape / modifie le texte, puis on coche les mots à mettre en gras / souligné.
-    Fiable partout (aucun module externe). Rendu identique sur le PDF et l'Excel.
-    `designations` : liste de (identifiant, texte_balisé). Retourne
-    (identifiant, nouveau_texte_balisé) dès que la mise en forme change, sinon None."""
-    with st.expander("✍️ Mettre en forme une désignation (gras / souligné)"):
+    """Mise en forme d'UNE désignation. Barre d'outils façon Word (Quill) si le module est
+    disponible, sinon repli sur l'éditeur par sélection de mots (toujours fonctionnel). Rendu
+    identique sur le PDF et l'Excel. `designations` : liste de (identifiant, texte_balisé).
+    Retourne (identifiant, nouveau_texte_balisé) au changement, sinon None."""
+    with st.expander("✍️ Mettre en forme une désignation (gras / italique / souligné)"):
         candidates = [(i, t) for i, t in designations if _texte(t)]
         if not candidates:
             st.caption("Ajoute d'abord une ligne avec une désignation.")
@@ -3255,6 +3964,10 @@ def editeur_mise_en_forme_ligne(designations, prefixe):
         cid = st.selectbox("Quelle ligne mettre en forme ?", [i for i, _ in candidates],
                            format_func=lambda i: libelles.get(i, str(i)), key=f"{prefixe}_fmt_sel")
         courant = _texte(dict(candidates).get(cid, ""))
+        if _rich_component is not None:
+            return _editeur_wysiwyg_ligne(cid, courant, prefixe)
+        if _QUILL_OK:
+            return _editeur_quill_ligne(cid, courant, prefixe)
         return _editeur_clic_ligne(cid, courant, prefixe)
 
 
@@ -3306,14 +4019,13 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
     st.session_state.setdefault("nd_memoriser", True)
     memoriser = (st.checkbox("Mémoriser ce client pour les prochains devis", key="nd_memoriser")
                  if client_inconnu else False)
-    with st.expander("Plus d'infos : date, objet, chantier, remarques"):
+    with st.expander("Plus d'infos : date, objet, chantier"):
         d1, d2, d3 = st.columns(3)
         date_devis = d1.date_input("Date du devis", format="DD/MM/YYYY", key="nd_date")
         date_debut = d2.text_input("Début des travaux", key="f_date_debut")
         duree = d3.text_input("Durée estimée", key="f_duree")
         objet = st.text_input("Objet du devis", key="f_objet",
                               placeholder="Ex. Remplacement chaudière par pompe à chaleur")
-        remarques = st.text_area("Remarques imprimées sur le devis", key="nd_remarques", height=68)
 
     # ---- ② Ajouter des postes ----
     st.markdown("#### ② Ajouter des postes")
@@ -3358,23 +4070,6 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
                 st.session_state["flash"] = "Postes fréquents enregistrés."
                 st.rerun()
 
-    with st.expander("📋 Coller des lignes depuis Excel"):
-        st.caption("Dans Excel, sélectionne tes lignes (colonnes **Désignation, Qté, Unité, PU HT**) "
-                   "et copie-les (Ctrl+C), puis colle-les ici (Ctrl+V) : chaque ligne devient une ligne "
-                   "du devis. La désignation seule suffit ; les autres colonnes sont facultatives.")
-        gen = st.session_state.setdefault("nd_colle_gen", 0)
-        colle = st.text_area("Colle ici (Ctrl+V)", key=f"nd_colle_{gen}", height=120,
-                             placeholder="Pose PAC air/eau ; 1 ; ens ; 9000\nDépose chaudière ; 1 ; u ; 500")
-        if st.button("➕ Ajouter ces lignes au devis", key=f"nd_colle_btn_{gen}"):
-            nouvelles = lignes_depuis_colle(colle)
-            if nouvelles:
-                st.session_state.devis_lignes = st.session_state.devis_lignes + nouvelles
-                st.session_state["nd_colle_gen"] = gen + 1
-                _bump_grille()
-                st.rerun()
-            else:
-                st.warning("Rien à ajouter : colle au moins une désignation.")
-
     # ---- ③ Lignes du devis (grille façon Excel) ----
     st.markdown("#### ③ Lignes du devis")
     st.caption("Édite directement dans le tableau, comme dans Excel : clique une case et modifie-la, "
@@ -3405,6 +4100,12 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
         st.session_state.devis_lignes = lignes
         _bump_grille()
         st.rerun()
+
+    # ---- Remarques (apparaissent sous le tableau sur le PDF) ----
+    st.markdown("##### 📝 Remarques sur le devis")
+    st.caption("Texte libre imprimé **sous le tableau**, en bas du devis (couleur, taille, listes, alignement).")
+    remarques = _editeur_bloc("Remarques — apparaissent sous le tableau sur le PDF",
+                              st.session_state.get("nd_remarques_init", ""), "nd_remarques_rich")
 
     with st.expander("⚙️ Options : TVA, marge, remise, main-d'œuvre, présentation"):
         o1, o2, o3, o4 = st.columns(4)
@@ -3515,12 +4216,7 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
         afficher_apercu(ent, mef_devis, infos, propres, totaux)
     if pret:
         with st.expander("Autres exports"):
-            st.download_button("📊 Exporter ce devis (Excel)",
-                               generer_excel_devis(ent, infos, propres, totaux,
-                                                   afficher_ttc=mef_devis.get("afficher_ttc", True)),
-                               f"{numero}.xlsx",
-                               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                               key="nd_excel")
+            _boutons_export(ent, infos, propres, totaux, mef_devis, numero, "nd")
 
 
 # ----------------------------------------------------------------------------
@@ -3724,14 +4420,24 @@ def main():
                     "statut": st.column_config.SelectboxColumn("Statut", options=STATUTS),
                     "date_modif": st.column_config.TextColumn("Modifié le", disabled=True)},
                 key="editeur_suivi")
-            c1, c2 = st.columns(2)
+            c1, c2, c3 = st.columns(3)
             if c1.button("💾 Enregistrer les statuts"):
                 maj_statuts(dict(zip(edited_s["numero"], edited_s["statut"])))
                 st.success("Statuts mis à jour.")
                 st.rerun()
-            c2.download_button("⬇️ Exporter les devis (Excel)", to_excel_bytes(vue),
+            c2.download_button("⬇️ Exporter le suivi (Excel)", generer_excel_suivi(ent, vue),
                                "suivi_devis.xlsx",
                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            if c3.button("🗂️ Tout exporter (Excel + Word)", use_container_width=True,
+                         help="Archive ZIP : le tableau de suivi + un dossier par devis "
+                              "contenant son Excel et son Word."):
+                with st.spinner("Génération de l'archive…"):
+                    st.session_state["zip_tous_devis"] = generer_zip_tous_devis(ent, saved, vue)
+            if st.session_state.get("zip_tous_devis"):
+                st.download_button("⬇️ Télécharger l'archive de tous les devis (.zip)",
+                                   st.session_state["zip_tous_devis"],
+                                   f"devis_{date.today().isoformat()}.zip", "application/zip",
+                                   key="zip_tous_devis_dl")
 
             st.divider()
             st.markdown("**Modifier ou re-télécharger un devis**")
@@ -3996,9 +4702,11 @@ def main():
         r1, r2, r3 = st.columns(3)
         libelle = f"🧾 Continuer mon devis ({en_cours} ligne(s))" if en_cours else "🧾 Nouveau devis"
         if r1.button(libelle, type="primary", use_container_width=True):
-            st.switch_page(p_nouveau)
+            st.session_state["devis_mode"] = "creer"
+            st.switch_page(p_devis_hub)
         if r2.button("📋 Reprendre un devis", use_container_width=True):
-            st.switch_page(p_devis)
+            st.session_state["devis_mode"] = "liste"
+            st.switch_page(p_devis_hub)
         if r3.button("📚 Mes prix", use_container_width=True):
             st.switch_page(p_prix)
 
@@ -4029,12 +4737,25 @@ def main():
             c[4].write(_texte(r["statut"]))
             if c[5].button("Ouvrir", key=f"acc_ouvrir_{r['numero']}", use_container_width=True):
                 st.session_state["suivi_pdf_sel"] = r["numero"]
-                st.switch_page(p_devis)
+                st.session_state["devis_mode"] = "liste"
+                st.switch_page(p_devis_hub)
+
+    # ---- DEVIS (page unique : liste + création plein écran) ----
+    def page_devis():
+        if st.session_state.get("devis_mode") == "creer":
+            if st.button("⟵ Retour à la liste des devis"):
+                st.session_state["devis_mode"] = "liste"
+                st.rerun()
+            page_nouveau_devis()
+            return
+        if st.button("➕ Nouveau devis", type="primary"):
+            st.session_state["devis_mode"] = "creer"
+            st.rerun()
+        page_mes_devis()
 
     # ---- MENU ----
     p_accueil = st.Page(page_accueil, title="Accueil", icon="🏠", url_path="accueil", default=True)
-    p_nouveau = st.Page(page_nouveau_devis, title="Nouveau devis", icon="🧾", url_path="nouveau-devis")
-    p_devis = st.Page(page_mes_devis, title="Mes devis", icon="📋", url_path="mes-devis")
+    p_devis_hub = st.Page(page_devis, title="Devis", icon="📋", url_path="devis")
     p_factures = st.Page(page_mes_factures, title="Mes factures", icon="🧾", url_path="mes-factures")
     p_clients = st.Page(page_clients, title="Mes clients", icon="👥", url_path="mes-clients")
     p_prix = st.Page(page_mes_prix, title="Mes prix", icon="📚", url_path="mes-prix")
@@ -4042,7 +4763,7 @@ def main():
     p_comptes = st.Page(page_comptes, icon="🔑", url_path="comptes",
                         title="Comptes utilisateurs" if est_admin else "Mon mot de passe")
     page = st.navigation({"": [p_accueil],
-                          "Devis & factures": [p_nouveau, p_devis, p_factures],
+                          "Devis & factures": [p_devis_hub, p_factures],
                           "Carnet": [p_clients, p_prix],
                           "Réglages": [p_entreprise, p_comptes]})
     support = _texte(st.session_state.get("support_owner")) if est_admin else ""
