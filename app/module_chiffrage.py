@@ -2896,7 +2896,7 @@ def panneau_comptes(zone=None):
 
             st.divider()
             st.markdown("**Comptes existants**")
-            st.dataframe(pd.DataFrame(lister_utilisateurs()), use_container_width=True,
+            st.dataframe(pd.DataFrame(lister_utilisateurs()), width="stretch",
                          hide_index=True)
 
     with zone.expander("🔔 Notifications par mail (admin)", expanded=False):
@@ -3003,10 +3003,10 @@ def galerie_modeles(base, couleur, cle) -> str:
         with cols[i % 2]:
             png = _vignette_modele(ent_json, k, couleur, sig)
             if png:
-                st.image(png, use_container_width=True)
+                st.image(png, width="stretch")
             choisi = st.session_state[etat] == k
             if st.button(("✅ " if choisi else "") + MODELES[k], key=f"{cle}_pick_{k}",
-                         use_container_width=True, type="primary" if choisi else "secondary"):
+                         width="stretch", type="primary" if choisi else "secondary"):
                 st.session_state[etat] = k
                 st.rerun()
     st.caption(DESCRIPTION_MODELES.get(st.session_state[etat], ""))
@@ -3038,19 +3038,19 @@ def _boutons_export(ent, infos, lignes, totaux, mef, numero, prefixe):
                        generer_excel_devis(ent, infos, lignes, totaux, afficher_ttc=ttc),
                        f"{numero}.xlsx",
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                       use_container_width=True, key=f"{prefixe}_excel")
+                       width="stretch", key=f"{prefixe}_excel")
     docx = generer_docx_devis(ent, infos, lignes, totaux, afficher_ttc=ttc)
     c2.download_button("📝 Word (.docx)", docx or b"", f"{numero}.docx",
                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                       use_container_width=True, disabled=not docx, key=f"{prefixe}_word")
+                       width="stretch", disabled=not docx, key=f"{prefixe}_word")
     c3, c4 = st.columns(2)
     c3.download_button("🧾 Données (CSV)",
                        generer_csv_devis(ent, infos, lignes, totaux, afficher_ttc=ttc),
                        f"{numero}.csv", "text/csv",
-                       use_container_width=True, key=f"{prefixe}_csv")
+                       width="stretch", key=f"{prefixe}_csv")
     png = generer_png_devis(ent, infos, lignes, totaux, mise_en_forme=mef)
     c4.download_button("🖼️ Image (.png)", png or b"", f"{numero}.png", "image/png",
-                       use_container_width=True, disabled=not png, key=f"{prefixe}_png")
+                       width="stretch", disabled=not png, key=f"{prefixe}_png")
     if not docx:
         st.caption("Export Word indisponible ici : ajoute « python-docx » à requirements.txt.")
     if not png:
@@ -3330,7 +3330,7 @@ def dialog_modifier_devis(numero, taux_horaire):
     st.caption("☑️ Coche « Option » pour une ligne en supplément : son prix s'affiche mais ne compte "
                "pas dans le total ; le client coche la case ☐ sur le PDF s'il la retient.")
     edite = st.data_editor(
-        etat["df"], num_rows="dynamic", use_container_width=True,
+        etat["df"], num_rows="dynamic", width="stretch",
         column_order=["ordre", "option", "groupe", "designation", "unite", "quantite", "prix_unitaire"],
         column_config={
             "ordre": st.column_config.NumberColumn("Ordre", step=1, format="%d", width="small"),
@@ -3364,7 +3364,7 @@ def dialog_modifier_devis(numero, taux_horaire):
             choix = b1.selectbox("Ouvrage", options, key="ed_biblio_choix",
                                  format_func=lambda i: f"{biblio.loc[i, 'designation']} ({biblio.loc[i, 'unite']})")
             qte = b2.number_input("Quantité", min_value=0.0, value=1.0, step=1.0, key="ed_biblio_qte")
-            if b3.button("➕ Ajouter", key="ed_biblio_ajout", use_container_width=True):
+            if b3.button("➕ Ajouter", key="ed_biblio_ajout", width="stretch"):
                 o = biblio.loc[choix].to_dict()
                 fourn = _num(o.get("prix_fourniture"))
                 mo = prix_mo(_num(o.get("temps_mo")), _num(o.get("nb_poseurs")),
@@ -3432,7 +3432,7 @@ def dialog_modifier_devis(numero, taux_horaire):
             st.dataframe(pd.DataFrame([{"Désignation": l["designation"], "Qté": l["quantite"],
                                         "Unité": l["unite"], "PU HT (€)": l["prix_unitaire"],
                                         "Total HT (€)": l["montant_ht"]} for l in lignes]),
-                         hide_index=True, use_container_width=True,
+                         hide_index=True, width="stretch",
                          column_config={"PU HT (€)": st.column_config.NumberColumn(format="%.2f"),
                                         "Total HT (€)": st.column_config.NumberColumn(format="%.2f")})
     else:
@@ -3471,14 +3471,14 @@ def dialog_modifier_devis(numero, taux_horaire):
               "lignes_json": json.dumps(lignes, ensure_ascii=False)}
 
     a1, a2, a3, a4 = st.columns(4)
-    if a1.button("💾 Enregistrer", type="primary", disabled=bloque, use_container_width=True):
+    if a1.button("💾 Enregistrer", type="primary", disabled=bloque, width="stretch"):
         if mettre_a_jour_devis(numero, champs):
             enregistrer_complement(numero, remise_type, remise_valeur, mentions.strip())
             enregistrer_mise_en_forme(numero, surcharge_devis, options_devis)
             _fermer_edition(f"Devis {numero} mis à jour.")
         else:
             st.error("Ce devis n'existe plus en base.")
-    if a2.button("🆕 Enregistrer comme nouveau", disabled=bloque, use_container_width=True):
+    if a2.button("🆕 Enregistrer comme nouveau", disabled=bloque, width="stretch"):
         nouveau = prochain_numero()
         if sauvegarder_devis({"numero": nouveau, **champs, "statut": "En attente"}):
             enregistrer_complement(nouveau, remise_type, remise_valeur, mentions.strip())
@@ -3495,8 +3495,8 @@ def dialog_modifier_devis(numero, taux_horaire):
         except Exception as exc:
             st.error(f"Génération PDF impossible : {exc}")
     a3.download_button("📄 Régénérer le PDF", pdf_bytes, f"{numero}.pdf", "application/pdf",
-                       disabled=bloque or not pdf_bytes, use_container_width=True, key="ed_pdf")
-    if a4.button("✖️ Annuler", use_container_width=True):
+                       disabled=bloque or not pdf_bytes, width="stretch", key="ed_pdf")
+    if a4.button("✖️ Annuler", width="stretch"):
         _fermer_edition()
 
     voir = st.toggle("👁️ Voir l'aperçu", key="ed_apercu", disabled=bloque)
@@ -3755,7 +3755,7 @@ def grille_lignes_devis(lignes) -> list:
         st.session_state["nd_grille_src_gid"] = gid
     df = st.session_state["nd_grille_src"]
     edited = st.data_editor(
-        df, num_rows="dynamic", use_container_width=True,
+        df, num_rows="dynamic", width="stretch",
         key=f"nd_grille_{gid}",
         column_order=["Option", "Section", "Désignation", "Unité", "Quantité", "PU HT (€)", "Total HT (€)"],
         column_config={
@@ -3899,7 +3899,7 @@ def _editeur_quill_ligne(cid, courant, prefixe):
     courants = ["Ø", "m²", "m³", "°", "°C", "€", "±", "×", "‰", "→"]
     cols = st.columns(len(courants))
     for _k, _sym in enumerate(courants):
-        if cols[_k].button(_sym, key=f"{prefixe}_symc_{emp}_{_k}", use_container_width=True):
+        if cols[_k].button(_sym, key=f"{prefixe}_symc_{emp}_{_k}", width="stretch"):
             _ajouter_symbole(_sym)
             st.rerun()
     with st.expander("➕ Plus de symboles"):
@@ -3915,7 +3915,7 @@ def _editeur_quill_ligne(cid, courant, prefixe):
     nouveau = _html_to_markers(st.session_state[kh])
     st.markdown("Aperçu : " + (_markers_to_html(nouveau) or "—"), unsafe_allow_html=True)
     if st.button("✅ Appliquer à la ligne", key=f"{prefixe}_quill_apply_{emp}",
-                 use_container_width=True):
+                 width="stretch"):
         st.session_state.pop(kh, None)       # repart propre au prochain passage
         return (cid, nouveau) if nouveau != courant else None
     return None
@@ -3933,7 +3933,7 @@ def _editeur_wysiwyg_ligne(cid, courant, prefixe):
     nouveau = _html_to_markers(html) if html else courant
     st.markdown("Aperçu : " + (_markers_to_html(nouveau) or "—"), unsafe_allow_html=True)
     if st.button("✅ Appliquer à la ligne", key=f"{prefixe}_rich_apply_{emp}",
-                 use_container_width=True):
+                 width="stretch"):
         return (cid, nouveau) if nouveau != courant else None
     return None
 
@@ -3986,7 +3986,7 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
     # ---- En-tête : numéro + points de départ ----
     h1, h2, h3 = st.columns([3, 2, 2], vertical_alignment="center")
     h1.subheader(f"Devis n° {numero}")
-    with h2.popover("📋 Partir d'un ancien devis", use_container_width=True, disabled=devis.empty):
+    with h2.popover("📋 Partir d'un ancien devis", width="stretch", disabled=devis.empty):
         if not devis.empty:
             libelles = {r["numero"]: f"{r['numero']} — {_texte(r['client_nom'])} — {r['date_devis']}"
                         for _, r in devis.iterrows()}
@@ -3994,12 +3994,12 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
                          format_func=lambda n: libelles.get(n, n), key="nd_dup_sel")
             if lignes:
                 st.caption("⚠️ Remplace le devis en cours de saisie.")
-            st.button("Utiliser ce devis comme base", type="primary", use_container_width=True,
+            st.button("Utiliser ce devis comme base", type="primary", width="stretch",
                       on_click=_cb_dupliquer, args=(devis,))
-    with h3.popover("🆕 Nouveau devis vierge", use_container_width=True):
+    with h3.popover("🆕 Nouveau devis vierge", width="stretch"):
         st.write("La saisie en cours sera effacée." if lignes and not deja_enregistre
                  else "Repartir d'un devis vide.")
-        st.button("Oui, repartir de zéro", type="primary", use_container_width=True,
+        st.button("Oui, repartir de zéro", type="primary", width="stretch",
                   on_click=_reinitialiser_devis, args=("Nouveau devis vierge prêt.",))
     if deja_enregistre:
         st.success(f"Devis {numero} enregistré. Si tu le modifies, clique de nouveau sur "
@@ -4054,18 +4054,18 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
             for k, i in enumerate(frequents):
                 o = biblio.loc[i].to_dict()
                 colonnes[k % 4].button(_texte(o.get("designation"))[:45], key=f"nd_fav_{i}",
-                                       use_container_width=True, on_click=_cb_favori,
+                                       width="stretch", on_click=_cb_favori,
                                        args=(o, taux_horaire))
     b1, b2 = st.columns(2)
-    b1.button("➕ Ligne libre (hors bibliothèque)", use_container_width=True, on_click=_cb_ligne_libre)
-    with b2.popover("⭐ Choisir mes postes fréquents", use_container_width=True, disabled=biblio.empty):
+    b1.button("➕ Ligne libre (hors bibliothèque)", width="stretch", on_click=_cb_ligne_libre)
+    with b2.popover("⭐ Choisir mes postes fréquents", width="stretch", disabled=biblio.empty):
         if not biblio.empty:
             designations = sorted({_texte(d) for d in biblio["designation"]} - {""})
             choisis = st.multiselect("Ouvrages à garder sous la main", designations,
                                      default=[f for f in favoris if f in designations],
                                      key="nd_favoris_sel")
             st.caption("Sans choix de ta part, l'outil propose les ouvrages que tu utilises le plus.")
-            if st.button("Enregistrer mes postes fréquents", use_container_width=True):
+            if st.button("Enregistrer mes postes fréquents", width="stretch"):
                 enregistrer_favoris(choisis)
                 st.session_state["flash"] = "Postes fréquents enregistrés."
                 st.rerun()
@@ -4165,7 +4165,7 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
     pret = bool(lignes) and not erreurs
 
     a1, a2, a3 = st.columns(3)
-    if a1.button("💾 Enregistrer le devis", type="primary", use_container_width=True):
+    if a1.button("💾 Enregistrer le devis", type="primary", width="stretch"):
         bloquants = (["Indique le nom du client (étape ①)."] if not client_nom.strip() else []) \
             + (["Ajoute au moins une ligne (étape ②)."] if not lignes else []) + erreurs
         if bloquants:
@@ -4209,7 +4209,7 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
         except Exception as exc:
             st.error(f"PDF impossible à générer : {exc}")
     a3.download_button("📄 Télécharger le PDF", pdf_bytes, f"{numero}.pdf", "application/pdf",
-                       disabled=not pdf_bytes, use_container_width=True, key="nd_pdf")
+                       disabled=not pdf_bytes, width="stretch", key="nd_pdf")
     if not pret and lignes:
         st.caption("Corrige les lignes signalées pour débloquer l'aperçu et le PDF.")
     if voir and pret:
@@ -4296,10 +4296,10 @@ def main():
             if favoris_only:
                 f = f[f["favori"]]
             st.caption(f"{len(f)} résultat(s) — aperçu (l'édition se fait sur le tableau complet ci-dessous) :")
-            st.dataframe(f, use_container_width=True, hide_index=True)
+            st.dataframe(f, width="stretch", hide_index=True)
 
         edite = st.data_editor(
-            biblio_full, num_rows="dynamic", use_container_width=True,
+            biblio_full, num_rows="dynamic", width="stretch",
             column_config={
                 "famille": st.column_config.SelectboxColumn("Famille", options=FAMILLES),
                 "code": "Code", "designation": "Désignation",
@@ -4350,7 +4350,7 @@ def main():
             comps = (pd.DataFrame(columns=["designation", "quantite"]) if choix == "+ Nouvel ensemble"
                      else ens_all[ens_all["nom"] == choix][["designation", "quantite"]].reset_index(drop=True))
             comps_edit = st.data_editor(
-                comps, num_rows="dynamic", use_container_width=True,
+                comps, num_rows="dynamic", width="stretch",
                 column_config={
                     "designation": st.column_config.SelectboxColumn("Ouvrage", options=designations),
                     "quantite": st.column_config.NumberColumn("Quantité", format="%.2f", default=1.0)},
@@ -4367,7 +4367,7 @@ def main():
     def page_clients():
         st.header("👥 Mes clients")
         edite_c = st.data_editor(
-            charger_clients(), num_rows="dynamic", use_container_width=True,
+            charger_clients(), num_rows="dynamic", width="stretch",
             column_config={
                 "nom": "Nom / Raison sociale", "adresse": "Adresse",
                 "telephone": "Téléphone", "email": "Email", "siret": "SIRET (si pro)"},
@@ -4411,7 +4411,7 @@ def main():
                 "date_modif": [_texte(v) for v in saved["date_modif"]],
             })
             edited_s = st.data_editor(
-                vue, use_container_width=True, hide_index=True,
+                vue, width="stretch", hide_index=True,
                 column_config={
                     "numero": st.column_config.TextColumn("N°", disabled=True),
                     "date_devis": st.column_config.TextColumn("Date", disabled=True),
@@ -4428,7 +4428,7 @@ def main():
             c2.download_button("⬇️ Exporter le suivi (Excel)", generer_excel_suivi(ent, vue),
                                "suivi_devis.xlsx",
                                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            if c3.button("🗂️ Tout exporter (Excel + Word)", use_container_width=True,
+            if c3.button("🗂️ Tout exporter (Excel + Word)", width="stretch",
                          help="Archive ZIP : le tableau de suivi + un dossier par devis "
                               "contenant son Excel et son Word."):
                 with st.spinner("Génération de l'archive…"):
@@ -4487,7 +4487,7 @@ def main():
                 pct = fc[1].number_input("Acompte (%)", min_value=0.0, max_value=100.0, step=5.0,
                                          value=_num(ent.get("acompte_pct")) or 30.0,
                                          key="fac_pct", disabled=type_f != "acompte")
-                if fc[2].button("🧾 Créer la facture", type="primary", use_container_width=True):
+                if fc[2].button("🧾 Créer la facture", type="primary", width="stretch"):
                     ok, num = creer_facture(rec, type_f, pct)
                     if ok:
                         notifier_admin("Facture créée")
@@ -4525,7 +4525,7 @@ def main():
             "statut_paiement": [(_texte(v) or "À payer") for v in fac["statut_paiement"]],
         })
         edited = st.data_editor(
-            vue, hide_index=True, use_container_width=True, key="editeur_factures",
+            vue, hide_index=True, width="stretch", key="editeur_factures",
             column_config={
                 "numero": st.column_config.TextColumn("N° facture", disabled=True),
                 "numero_devis": st.column_config.TextColumn("Devis", disabled=True),
@@ -4701,13 +4701,13 @@ def main():
         en_cours = len(st.session_state.devis_lignes) if not st.session_state.get("nd_enregistre") else 0
         r1, r2, r3 = st.columns(3)
         libelle = f"🧾 Continuer mon devis ({en_cours} ligne(s))" if en_cours else "🧾 Nouveau devis"
-        if r1.button(libelle, type="primary", use_container_width=True):
+        if r1.button(libelle, type="primary", width="stretch"):
             st.session_state["devis_mode"] = "creer"
             st.switch_page(p_devis_hub)
-        if r2.button("📋 Reprendre un devis", use_container_width=True):
+        if r2.button("📋 Reprendre un devis", width="stretch"):
             st.session_state["devis_mode"] = "liste"
             st.switch_page(p_devis_hub)
-        if r3.button("📚 Mes prix", use_container_width=True):
+        if r3.button("📚 Mes prix", width="stretch"):
             st.switch_page(p_prix)
 
         devis = charger_devis()
@@ -4735,7 +4735,7 @@ def main():
             c[2].write(_texte(r["date_devis"]))
             c[3].write(_eur(r["total_ttc"]))
             c[4].write(_texte(r["statut"]))
-            if c[5].button("Ouvrir", key=f"acc_ouvrir_{r['numero']}", use_container_width=True):
+            if c[5].button("Ouvrir", key=f"acc_ouvrir_{r['numero']}", width="stretch"):
                 st.session_state["suivi_pdf_sel"] = r["numero"]
                 st.session_state["devis_mode"] = "liste"
                 st.switch_page(p_devis_hub)
@@ -4771,7 +4771,7 @@ def main():
         st.caption(f"Connecté : {st.session_state.get('user', '')}")
         if support:
             st.warning(f"🛟 Mode support\nCompte « {support} »")
-            if st.button("⟵ Revenir à mon compte (admin)", use_container_width=True, type="primary"):
+            if st.button("⟵ Revenir à mon compte (admin)", width="stretch", type="primary"):
                 st.session_state.pop("support_owner", None)
                 _reinitialiser_devis()   # repart d'un devis vierge, numéro de ton compte
                 st.session_state["flash"] = "Retour à ton compte admin."
@@ -4784,8 +4784,8 @@ def main():
                     "💾 Télécharger la sauvegarde", sauvegarde_base_excel(),
                     f"sauvegarde_chiffrage_{_slug(_owner())}_{date.today().isoformat()}.xlsx",
                     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    use_container_width=True)
-        if st.button("Se déconnecter", use_container_width=True):
+                    width="stretch")
+        if st.button("Se déconnecter", width="stretch"):
             st.session_state.clear()
             st.rerun()
     if support:
