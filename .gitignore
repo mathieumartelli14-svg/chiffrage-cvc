@@ -18,3 +18,6 @@ rapport_tests.xml
 *.db
 .venv/
 .pytest_cache/
+rapport_e2e.md
+rapport_e2e.json
+rapport_e2e.xml

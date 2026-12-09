@@ -1,2 +1,7 @@
 # Dépendances de test (séparées de la prod). À installer pour lancer le harnais.
 pytest>=8.0
+
+# E2E navigateur (phase 2) : pilote la vraie UI.
+# Après install : python -m playwright install chromium
+playwright>=1.47
+pytest-playwright>=0.5

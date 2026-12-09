@@ -54,3 +54,45 @@ jobs:
             --title "🔴 Tests en échec (run planifié du $(date +%F))" \
             --body-file rapport_tests.md \
             --label "bug" || true
+
+  e2e:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Installer les dépendances
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Installer le navigateur Playwright
+        run: python -m playwright install --with-deps chromium
+
+      - name: Lancer les tests E2E (navigateur)
+        run: python tests/run_tests.py --e2e
+
+      - name: Publier le rapport E2E
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rapport-e2e
+          path: |
+            rapport_e2e.md
+            rapport_e2e.json
+
+      - name: Ouvrir une issue si la nuit E2E a échoué
+        if: ${{ failure() && github.event_name == 'schedule' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create \
+            --title "🔴 E2E en échec (run planifié du $(date +%F))" \
+            --body-file rapport_e2e.md \
+            --label "bug" || true

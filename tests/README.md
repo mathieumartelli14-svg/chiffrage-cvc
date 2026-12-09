@@ -33,21 +33,45 @@ Postgres (via `st.secrets`) — rien ne change.
 - **Logique métier** : calcul des totaux, options hors total, mise en forme du
   texte (gras/souligné), validation des lignes.
 
-## Le contrat (pour plus tard)
+## Phase 2 — E2E navigateur (livré)
 
-`tests/run_tests.py` expose `lancer_tests() -> dict` (rapport structuré). C'est le
-point d'entrée que l'orchestrateur pourra appeler tel quel, sans rien savoir du
-reste (« lance les tests et dis-moi ce qui casse »).
+Un vrai navigateur (Playwright) lance l'app en local sur base de test et la
+pilote comme un utilisateur. C'est ce que l'outil natif ne pouvait pas faire :
+parcours multi-écrans et enchaînements d'actions réels.
 
-## Limite connue / phase 2
+Couvert :
+- **Crawler** : login + parcours de tous les écrans, aucune bannière d'erreur
+  Streamlit ne doit apparaître (la classe de bug qu'a subie la cliente).
+- **Parcours bug `_pick_`** reproduit en vrai : nouveau devis → options →
+  « Personnaliser la mise en forme » → rerun, sans crash.
 
-La navigation écran par écran (`st.navigation` par fonctions) n'est pas pilotable
-par l'outil de test natif de Streamlit. La couverture UI complète (parcours
-multi-écrans, enchaînements d'actions) sera le rôle de la **couche IA/navigateur**
-(Playwright + agent), qui pilote la vraie interface.
+Installer et lancer les E2E sur ton PC :
+
+```bat
+pip install -r requirements-dev.txt
+python -m playwright install chromium
+python tests\run_tests.py --e2e      :: ou : pytest tests/e2e -m e2e
+```
+
+Les E2E sont **désélectionnés par défaut** (`pytest` seul ne lance que l'unitaire,
+rapide). Il faut `--e2e` / `-m e2e` pour les déclencher.
+
+## Le contrat (orchestrateur-ready)
+
+`tests/run_tests.py` expose `lancer_tests() -> dict` (unitaire) et
+`lancer_e2e() -> dict` (navigateur), tous deux renvoyant le même rapport
+structuré. C'est le point d'entrée que l'orchestrateur appellera tel quel
+(« lance les tests et dis-moi ce qui casse »), sans rien savoir du reste.
+
+## Reste à faire (incrément suivant)
+
+**Agent IA exploratoire** : un agent (Claude) qui pilote le navigateur de façon
+autonome, enchaîne des actions imprévues et *juge* le résultat pour trouver des
+bugs *nouveaux*. Il réutilisera les mêmes primitives de pilotage que les E2E
+ci-dessus. C'est la seule brique de la phase 2 pas encore construite.
 
 ## CI
 
-`.github/workflows/tests.yml` : tests à chaque push/PR, à la demande (onglet
-Actions), et chaque nuit. Le rapport est publié en artefact ; en cas d'échec la
-nuit, une issue est ouverte automatiquement.
+`.github/workflows/tests.yml` : deux jobs (unitaire + E2E) à chaque push/PR, à la
+demande (onglet Actions) et chaque nuit. Les rapports sont publiés en artefacts ;
+en cas d'échec la nuit, une issue est ouverte automatiquement.
