@@ -3337,7 +3337,7 @@ def dialog_modifier_devis(numero, taux_horaire):
 
     # ---- Assistant IA (fenêtre dans le devis en édition) — réservé à l'admin ----
     if st.session_state.get("is_admin"):
-        with st.expander("🤖 Assistant IA — demande-lui de modifier ce devis"):
+        with st.expander("🤖 Assistant IA (bêta) — demande-lui de modifier ce devis"):
             _panneau_assistant(input_key="ed_assistant_input")
 
     # ---- En-tête ----
@@ -4049,7 +4049,7 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
     # NB : la clé du chat NE DOIT PAS commencer par nd_/f_ — sinon _conserver_saisie
     # tenterait de réécrire la valeur d'un st.chat_input (interdit) -> crash.
     if st.session_state.get("is_admin"):
-        with st.expander("🤖 Assistant IA — demande-lui de remplir le devis"):
+        with st.expander("🤖 Assistant IA (bêta) — demande-lui de remplir le devis"):
             _panneau_assistant(input_key="assistant_input_devis")
 
     # ---- ① Client ----
@@ -4429,7 +4429,8 @@ def _panneau_assistant(input_key="assistant_input"):
         st.error("Le module `anthropic` n'est pas installé (ajoute-le à requirements.txt).")
         return
 
-    st.caption("Je peux chercher dans ta bibliothèque, **ajouter des lignes**, renseigner le client "
+    st.caption("🧪 **Bêta** — en test sur le compte admin uniquement. "
+               "Je peux chercher dans ta bibliothèque, **ajouter des lignes**, renseigner le client "
                "et régler les options. Vérifie toujours les prix avant d'envoyer le devis.")
     st.session_state.setdefault("assistant_chat", [])
 
@@ -4476,7 +4477,7 @@ def _panneau_assistant(input_key="assistant_input"):
 
 
 def page_assistant():
-    st.markdown("#### 🤖 Assistant devis")
+    st.markdown("#### 🤖 Assistant devis · bêta")
     _panneau_assistant(input_key="assistant_input")
 
 
@@ -5023,7 +5024,7 @@ def main():
     p_entreprise = st.Page(page_entreprise, title="Mon entreprise", icon="🏢", url_path="mon-entreprise")
     p_comptes = st.Page(page_comptes, icon="🔑", url_path="comptes",
                         title="Comptes utilisateurs" if est_admin else "Mon mot de passe")
-    p_assistant = st.Page(page_assistant, title="Assistant", icon="🤖", url_path="assistant")
+    p_assistant = st.Page(page_assistant, title="Assistant (bêta)", icon="🤖", url_path="assistant")
     # L'assistant IA est réservé à l'admin (toi) : il consomme la clé API de l'app.
     devis_factures = ([p_devis_hub, p_assistant, p_factures] if est_admin
                       else [p_devis_hub, p_factures])
