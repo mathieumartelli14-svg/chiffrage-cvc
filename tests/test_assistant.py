@@ -165,3 +165,20 @@ def test_bloc_document_jpg_par_extension(mod):
     b = mod._bloc_document(_Fichier(b"\xff\xd8\xff", "photo.jpg", ""))
     assert b["type"] == "image"
     assert b["source"]["media_type"] == "image/jpeg"
+
+
+# ---- Barre d'utilisation : calcul du coût ----
+
+class _Usage:
+    def __init__(self, i, o):
+        self.input_tokens, self.output_tokens = i, o
+
+
+def test_cout_appel_haiku(mod):
+    c = mod._assistant_cout_appel("claude-haiku-5-5", _Usage(1_000_000, 1_000_000))
+    assert round(c, 4) == 0.60  # 0.10 + 0.50
+
+
+def test_cout_appel_sonnet(mod):
+    c = mod._assistant_cout_appel("claude-sonnet-5-5", _Usage(500_000, 100_000))
+    assert round(c, 4) == 2.0   # 0.5M*2 + 0.1M*10

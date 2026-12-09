@@ -4284,6 +4284,40 @@ SYSTEME_ASSISTANT = (
     "incertain plutôt que d'inventer des quantités ou des prix."
 )
 
+# Prix API (USD par million de tokens, entrée/sortie) ; on compte ~1 $ ≈ 1 € (marge de sécu).
+PRIX_MODELE = {
+    "claude-haiku-5-5": (0.10, 0.50),
+    "claude-sonnet-5-5": (2.0, 10.0),
+}
+ASSISTANT_BUDGET_MOIS_EUR = 5.0   # plafond mensuel de l'assistant (modifiable)
+
+
+def _assistant_cout_appel(modele, usage) -> float:
+    """Coût (€) d'un appel API à partir des tokens consommés."""
+    pin, pout = PRIX_MODELE.get(modele, (2.0, 10.0))
+    nin = getattr(usage, "input_tokens", 0) or 0
+    nout = getattr(usage, "output_tokens", 0) or 0
+    return (nin / 1_000_000) * pin + (nout / 1_000_000) * pout
+
+
+def _assistant_mois() -> str:
+    return datetime.now().strftime("%Y-%m")
+
+
+def _assistant_cout_mois() -> float:
+    """Coût cumulé de l'assistant pour le mois en cours (compte admin)."""
+    row = _reglage_lire(_owner(), f"assistant_cout_{_assistant_mois()}")
+    try:
+        return float(row[0]) if row and row[0] is not None else 0.0
+    except Exception:
+        return 0.0
+
+
+def _assistant_ajouter_cout(cout: float) -> float:
+    total = _assistant_cout_mois() + float(cout or 0.0)
+    _reglage_ecrire(_owner(), f"assistant_cout_{_assistant_mois()}", valeur=f"{total:.6f}")
+    return total
+
 OUTILS_ASSISTANT = [
     {"name": "rechercher_bibliotheque",
      "description": "Cherche des ouvrages dans la bibliothèque de prix de l'utilisateur.",
@@ -4459,6 +4493,10 @@ def _assistant_boucle(messages, cle, modele):
         rep = client.messages.create(
             model=modele, max_tokens=1024, system=SYSTEME_ASSISTANT,
             tools=OUTILS_ASSISTANT, messages=messages)
+        try:
+            _assistant_ajouter_cout(_assistant_cout_appel(modele, rep.usage))
+        except Exception:
+            pass
         messages.append({"role": "assistant", "content": rep.content})
         for b in rep.content:
             if getattr(b, "type", None) == "text" and getattr(b, "text", ""):
@@ -4490,6 +4528,13 @@ def _panneau_assistant(input_key="assistant_input"):
     st.caption("🧪 **Bêta** — en test sur le compte admin uniquement. Je peux chercher dans ta "
                "bibliothèque, **ajouter des lignes**, renseigner le client, régler les options, et "
                "**lire un document ou un plan** pour en tirer le devis. Vérifie toujours les prix.")
+
+    # Barre d'utilisation (coût estimé du mois / budget).
+    cout = _assistant_cout_mois()
+    budget = ASSISTANT_BUDGET_MOIS_EUR
+    frac = min(cout / budget, 1.0) if budget else 0.0
+    st.progress(frac, text=f"Utilisation ce mois : {cout:.2f} € / {budget:.0f} €")
+
     st.session_state.setdefault("assistant_chat", [])
 
     for m in st.session_state.assistant_chat:
@@ -4502,6 +4547,10 @@ def _panneau_assistant(input_key="assistant_input"):
     saisie = st.chat_input("Ex. : « ajoute un radiateur 1000W ×3 » ou « fais le devis depuis ce plan »",
                            key=input_key)
     if saisie:
+        if cout >= budget:   # plafond mensuel atteint : on bloque les appels
+            st.warning(f"Budget mensuel de l'assistant atteint ({budget:.0f} €). "
+                       "Augmente ASSISTANT_BUDGET_MOIS_EUR si besoin.")
+            return
         # Pas de st.rerun() (fermerait le dialog d'édition) : on affiche en direct, et le
         # reste de l'écran (lignes/totaux) se met à jour dans ce run (panneau rendu avant).
         note = saisie + (f"\n\n📎 *{fichier.name}*" if fichier is not None else "")
