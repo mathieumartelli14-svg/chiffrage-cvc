@@ -4040,6 +4040,12 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
         st.success(f"Devis {numero} enregistré. Si tu le modifies, clique de nouveau sur "
                    "« Enregistrer » pour le mettre à jour. Sinon : « 🆕 Nouveau devis vierge ».")
 
+    # ---- Assistant IA (fenêtre dans le devis) ----
+    # NB : la clé du chat NE DOIT PAS commencer par nd_/f_ — sinon _conserver_saisie
+    # tenterait de réécrire la valeur d'un st.chat_input (interdit) -> crash.
+    with st.expander("🤖 Assistant IA — demande-lui de remplir le devis"):
+        _panneau_assistant(input_key="assistant_input_devis")
+
     # ---- ① Client ----
     st.markdown("#### ① Client")
     noms = sorted({_texte(n) for n in clients["nom"]} - {""})
@@ -4371,8 +4377,9 @@ def _assistant_texte(contenu):
     return "\n".join(morceaux)
 
 
-def page_assistant():
-    st.markdown("#### 🤖 Assistant devis")
+def _panneau_assistant(input_key="assistant_input"):
+    """Panneau de chat réutilisable (page dédiée ET fenêtre dans le devis).
+    Conversation partagée via la clé de session « assistant_chat »."""
     cle = _assistant_cle_api()
     if not cle:
         st.info("Ajoute ta clé API Anthropic dans les secrets (ANTHROPIC_API_KEY) "
@@ -4384,8 +4391,8 @@ def page_assistant():
         st.error("Le module `anthropic` n'est pas installé (ajoute-le à requirements.txt).")
         return
 
-    st.caption("Je peux chercher dans ta bibliothèque, **ajouter des lignes** au devis en cours "
-               "et faire le récap. Vérifie toujours les prix avant d'envoyer le devis.")
+    st.caption("Je peux chercher dans ta bibliothèque, **ajouter des lignes**, renseigner le client "
+               "et régler les options. Vérifie toujours les prix avant d'envoyer le devis.")
     st.session_state.setdefault("assistant_chat", [])
 
     for m in st.session_state.assistant_chat:
@@ -4393,7 +4400,7 @@ def page_assistant():
         if txt and m["role"] in ("user", "assistant"):
             st.chat_message(m["role"]).write(txt)
 
-    saisie = st.chat_input("Ex. : ajoute un radiateur acier 1000W en quantité 3")
+    saisie = st.chat_input("Ex. : ajoute un radiateur acier 1000W en quantité 3", key=input_key)
     if saisie:
         st.session_state.assistant_chat.append({"role": "user", "content": saisie})
         client = anthropic.Anthropic(api_key=cle)
@@ -4419,6 +4426,11 @@ def page_assistant():
         except Exception as exc:
             st.error(f"Erreur de l'assistant : {exc}")
         st.rerun()
+
+
+def page_assistant():
+    st.markdown("#### 🤖 Assistant devis")
+    _panneau_assistant(input_key="assistant_input")
 
 
 # ----------------------------------------------------------------------------
