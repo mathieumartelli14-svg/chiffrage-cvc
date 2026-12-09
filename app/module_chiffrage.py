@@ -3335,9 +3335,10 @@ def dialog_modifier_devis(numero, taux_horaire):
         st.warning(f"TVA enregistrée ({_num(rec.get('tva_pct')):g} %) hors liste autorisée : "
                    "remplacée par 20 %, vérifie avant d'enregistrer.")
 
-    # ---- Assistant IA (fenêtre dans le devis en édition) ----
-    with st.expander("🤖 Assistant IA — demande-lui de modifier ce devis"):
-        _panneau_assistant(input_key="ed_assistant_input")
+    # ---- Assistant IA (fenêtre dans le devis en édition) — réservé à l'admin ----
+    if st.session_state.get("is_admin"):
+        with st.expander("🤖 Assistant IA — demande-lui de modifier ce devis"):
+            _panneau_assistant(input_key="ed_assistant_input")
 
     # ---- En-tête ----
     c1, c2 = st.columns([2, 1])
@@ -4044,11 +4045,12 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
         st.success(f"Devis {numero} enregistré. Si tu le modifies, clique de nouveau sur "
                    "« Enregistrer » pour le mettre à jour. Sinon : « 🆕 Nouveau devis vierge ».")
 
-    # ---- Assistant IA (fenêtre dans le devis) ----
+    # ---- Assistant IA (fenêtre dans le devis) — réservé à l'admin (consomme la clé API) ----
     # NB : la clé du chat NE DOIT PAS commencer par nd_/f_ — sinon _conserver_saisie
     # tenterait de réécrire la valeur d'un st.chat_input (interdit) -> crash.
-    with st.expander("🤖 Assistant IA — demande-lui de remplir le devis"):
-        _panneau_assistant(input_key="assistant_input_devis")
+    if st.session_state.get("is_admin"):
+        with st.expander("🤖 Assistant IA — demande-lui de remplir le devis"):
+            _panneau_assistant(input_key="assistant_input_devis")
 
     # ---- ① Client ----
     st.markdown("#### ① Client")
@@ -5022,8 +5024,11 @@ def main():
     p_comptes = st.Page(page_comptes, icon="🔑", url_path="comptes",
                         title="Comptes utilisateurs" if est_admin else "Mon mot de passe")
     p_assistant = st.Page(page_assistant, title="Assistant", icon="🤖", url_path="assistant")
+    # L'assistant IA est réservé à l'admin (toi) : il consomme la clé API de l'app.
+    devis_factures = ([p_devis_hub, p_assistant, p_factures] if est_admin
+                      else [p_devis_hub, p_factures])
     page = st.navigation({"": [p_accueil],
-                          "Devis & factures": [p_devis_hub, p_assistant, p_factures],
+                          "Devis & factures": devis_factures,
                           "Carnet": [p_clients, p_prix],
                           "Réglages": [p_entreprise, p_comptes]})
     support = _texte(st.session_state.get("support_owner")) if est_admin else ""
