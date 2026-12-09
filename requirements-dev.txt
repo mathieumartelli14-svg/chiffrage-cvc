@@ -1,0 +1,2 @@
+# Dépendances de test (séparées de la prod). À installer pour lancer le harnais.
+pytest>=8.0

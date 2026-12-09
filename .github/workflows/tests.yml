@@ -1,0 +1,56 @@
+name: Tests chiffrage-cvc
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:        # lancement à la demande (onglet Actions)
+  schedule:
+    - cron: "17 3 * * *"    # run planifié : chaque nuit ~04h17 Paris
+
+# Base de test = SQLite jetable. Jamais la prod (Postgres via secrets).
+env:
+  CHIFFRAGE_DB_URL: "sqlite:///./ci_test.db"
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write          # pour l'ouverture d'issue automatique (run planifié)
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Installer les dépendances
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Lancer la suite de tests
+        id: tests
+        run: python tests/run_tests.py
+
+      - name: Publier le rapport
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rapport-tests
+          path: |
+            rapport_tests.md
+            rapport_tests.json
+
+      # Issue automatique UNIQUEMENT sur le run planifié (évite le spam à chaque push).
+      - name: Ouvrir une issue si la nuit a échoué
+        if: ${{ failure() && github.event_name == 'schedule' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh issue create \
+            --title "🔴 Tests en échec (run planifié du $(date +%F))" \
+            --body-file rapport_tests.md \
+            --label "bug" || true

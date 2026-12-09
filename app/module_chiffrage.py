@@ -6,6 +6,7 @@
 
 import json
 import hashlib
+import os
 import re
 import secrets as pysecrets
 import smtplib
@@ -85,6 +86,11 @@ ENTREPRISE_CHAMPS = [
 # ----------------------------------------------------------------------------
 @st.cache_resource
 def get_engine():
+    # Base injectable pour les tests / environnement isole : si CHIFFRAGE_DB_URL
+    # est definie (ex. sqlite:///chemin), on l'utilise ; sinon on garde la prod (secrets).
+    url = os.environ.get("CHIFFRAGE_DB_URL")
+    if url:
+        return create_engine(url)
     db = st.secrets["db"]
     url = (
         f"postgresql+psycopg2://{db['user']}:{db['password']}"
