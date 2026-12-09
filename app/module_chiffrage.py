@@ -64,8 +64,8 @@ TYPES_FACTURE = {"totale": "Facture totale", "acompte": "Facture d'acompte",
 COMPLEMENT_COLS = ["numero", "remise_type", "remise_valeur", "mentions", "date_modif",
                    "mise_en_forme", "options_variantes"]
 # Colonnes de l'éditeur de lignes (les 3 dernières sont conservées mais masquées)
-COLS_EDITION = ["ordre", "option", "groupe", "designation", "unite", "quantite", "prix_unitaire",
-                "prix_fourniture", "mo_unit", "mo_active"]
+COLS_EDITION = ["_id", "ordre", "option", "groupe", "designation", "unite", "quantite",
+                "prix_unitaire", "prix_fourniture", "mo_unit", "mo_active"]
 ENTREPRISE_CHAMPS = [
     "raison_sociale", "forme_juridique", "adresse", "siret", "tva_intra",
     "assurance_nom", "assurance_police", "assurance_couverture",
@@ -3143,6 +3143,10 @@ def _df_edition(lignes) -> pd.DataFrame:
         if c not in df.columns:
             df[c] = None
     df = df[COLS_EDITION].reset_index(drop=True)
+    # Identifiant stable par ligne : sert d'ancre a la mise en forme (gras/souligne)
+    # pour viser la bonne ligne meme apres un reordonnancement ou un ajout.
+    df["_id"] = [v if (isinstance(v, str) and v) else pysecrets.token_hex(4)
+                 for v in df["_id"]]
     # Types forcés : sur un devis sans ligne, pandas typerait les colonnes texte
     # en float et st.data_editor refuserait de les éditer.
     df["ordre"] = pd.Series([float(i) for i in range(1, len(df) + 1)], index=df.index, dtype=float)
@@ -3357,6 +3361,15 @@ def dialog_modifier_devis(numero, taux_horaire):
             "prix_unitaire": st.column_config.NumberColumn("PU HT (€)", min_value=0.0, format="%.2f")},
         key=f"ed_lignes_{etat['jeton']}_{etat['version']}")
 
+    # Les lignes ajoutees dans la grille ou depuis la bibliotheque arrivent sans _id :
+    # on leur en donne un (stable) avant toute mise en forme pour viser la bonne ligne.
+    _ids = edite["_id"].tolist() if "_id" in edite.columns else []
+    if any(not (isinstance(v, str) and v) for v in _ids):
+        edite["_id"] = [v if (isinstance(v, str) and v) else pysecrets.token_hex(4)
+                        for v in _ids]
+        _figer_edition(etat, edite)
+        st.rerun(scope="fragment")
+
     if st.button("↕️ Appliquer l'ordre", key="ed_ordre"):
         df = edite.copy()
         df["_pos"] = range(len(df))
@@ -3384,7 +3397,8 @@ def dialog_modifier_devis(numero, taux_horaire):
                 mo = prix_mo(_num(o.get("temps_mo")), _num(o.get("nb_poseurs")),
                              _num(o.get("taux_horaire")) or taux_horaire)
                 sans_mo = st.session_state.get("ed_sans_mo", False)
-                nouvelle = {"ordre": _num(edite["ordre"].max()) + 1, "groupe": "",
+                nouvelle = {"_id": pysecrets.token_hex(4),
+                            "ordre": _num(edite["ordre"].max()) + 1, "groupe": "",
                             "designation": _texte(o.get("designation")), "unite": _texte(o.get("unite")),
                             "quantite": qte, "prix_unitaire": fourn + (0 if sans_mo else mo),
                             "prix_fourniture": fourn, "mo_unit": mo, "mo_active": True}
@@ -3392,11 +3406,12 @@ def dialog_modifier_devis(numero, taux_horaire):
                 st.rerun(scope="fragment")
 
     maj = editeur_mise_en_forme_ligne(
-        [(i, edite.iloc[i]["designation"]) for i in range(len(edite))], "ed")
+        list(zip(edite["_id"].tolist(), edite["designation"].tolist())), "ed")
     if maj:
-        idx, desig = maj
-        if 0 <= idx < len(edite):
-            edite.iloc[idx, edite.columns.get_loc("designation")] = desig
+        cid, desig = maj
+        masque = edite["_id"] == cid
+        if masque.any():
+            edite.loc[masque, "designation"] = desig
             _figer_edition(etat, edite)
             st.rerun(scope="fragment")
 
