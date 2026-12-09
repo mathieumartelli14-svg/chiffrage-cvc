@@ -57,3 +57,30 @@ def test_recherche_bibliotheque_ne_plante_pas(mod, monkeypatch):
 def test_outil_inconnu_renvoie_une_erreur(mod, monkeypatch):
     monkeypatch.setattr(mod.st, "session_state", _SS())
     assert "erreur" in mod._assistant_executer("nimporte_quoi", {})
+
+
+def test_definir_client(mod, monkeypatch):
+    monkeypatch.setattr(mod.st, "session_state", _SS())
+    r = mod._assistant_executer("definir_client",
+                                {"nom": "SCI Dupont", "adresse": "12 rue des Lilas, Aix"})
+    assert r["ok"] is True
+    assert mod.st.session_state["f_client_nom"] == "SCI Dupont"
+    assert mod.st.session_state["f_client_adresse"] == "12 rue des Lilas, Aix"
+
+
+def test_definir_options_tva_valide(mod, monkeypatch):
+    monkeypatch.setattr(mod.st, "session_state", _SS())
+    r = mod._assistant_executer("definir_options",
+                                {"tva": 10.0, "marge": 15, "remise_type": "€", "remise_valeur": 50})
+    assert r["ok"] is True
+    assert mod.st.session_state["nd_tva"] == 10.0
+    assert mod.st.session_state["nd_marge"] == 15
+    assert mod.st.session_state["nd_remise_type"] == "€"
+    assert mod.st.session_state["nd_remise_valeur"] == 50
+
+
+def test_definir_options_tva_invalide(mod, monkeypatch):
+    monkeypatch.setattr(mod.st, "session_state", _SS())
+    r = mod._assistant_executer("definir_options", {"tva": 7.0})
+    assert "erreur" in r
+    assert "nd_tva" not in mod.st.session_state  # rien appliqué

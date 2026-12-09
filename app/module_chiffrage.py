@@ -4277,6 +4277,19 @@ OUTILS_ASSISTANT = [
     {"name": "recapituler_devis",
      "description": "Donne les lignes et le total HT du devis en cours.",
      "input_schema": {"type": "object", "properties": {}}},
+    {"name": "definir_client",
+     "description": "Renseigne le client du devis en cours (nom, et adresse si fournie).",
+     "input_schema": {"type": "object",
+                      "properties": {"nom": {"type": "string"}, "adresse": {"type": "string"}},
+                      "required": ["nom"]}},
+    {"name": "definir_options",
+     "description": "Règle les options du devis en cours : TVA (%), marge (%), remise. "
+                    "Ne renseigne que les champs demandés.",
+     "input_schema": {"type": "object",
+                      "properties": {"tva": {"type": "number"},
+                                     "marge": {"type": "number"},
+                                     "remise_type": {"type": "string", "enum": ["%", "€"]},
+                                     "remise_valeur": {"type": "number"}}}},
 ]
 
 
@@ -4309,6 +4322,31 @@ def _assistant_executer(nom, args):
                 "lignes": [{"designation": l.get("designation"), "quantite": l.get("quantite"),
                             "prix_unitaire": l.get("prix_unitaire")} for l in lignes],
                 "total_ht": round(_num(tot.get("total_ht")), 2)}
+    if nom == "definir_client":
+        st.session_state["f_client_nom"] = _texte(args.get("nom"))
+        if args.get("adresse") is not None:
+            st.session_state["f_client_adresse"] = _texte(args.get("adresse"))
+        return {"ok": True, "client": _texte(args.get("nom"))}
+    if nom == "definir_options":
+        applique = {}
+        if args.get("tva") is not None:
+            tva = _num(args.get("tva"))
+            if tva not in TVA_AUTORISEES:
+                return {"erreur": f"TVA {tva:g} non autorisée. Valeurs possibles : "
+                                  f"{[float(v) for v in TVA_AUTORISEES]}"}
+            st.session_state["nd_tva"] = tva
+            applique["tva"] = tva
+        if args.get("marge") is not None:
+            st.session_state["nd_marge"] = _num(args.get("marge"))
+            applique["marge"] = _num(args.get("marge"))
+        if args.get("remise_type") is not None:
+            rt = "€" if args.get("remise_type") == "€" else "%"
+            st.session_state["nd_remise_type"] = rt
+            applique["remise_type"] = rt
+        if args.get("remise_valeur") is not None:
+            st.session_state["nd_remise_valeur"] = _num(args.get("remise_valeur"))
+            applique["remise_valeur"] = _num(args.get("remise_valeur"))
+        return {"ok": True, "applique": applique}
     return {"erreur": f"outil inconnu : {nom}"}
 
 
