@@ -136,3 +136,32 @@ def test_definir_client_en_edition_vise_ed_client_nom(mod, monkeypatch):
     mod._assistant_executer("definir_client", {"nom": "Client Edit"})
     assert ss["ed_client_nom"] == "Client Edit"
     assert "f_client_nom" not in ss
+
+
+# ---- Lecture de document / plan : transformation en bloc API ----
+
+class _Fichier:
+    def __init__(self, data, name, type_mime):
+        self._data, self.name, self.type = data, name, type_mime
+
+    def getvalue(self):
+        return self._data
+
+
+def test_bloc_document_pdf(mod):
+    b = mod._bloc_document(_Fichier(b"%PDF-1.4 ...", "plan.pdf", "application/pdf"))
+    assert b["type"] == "document"
+    assert b["source"]["media_type"] == "application/pdf"
+    assert b["source"]["type"] == "base64" and b["source"]["data"]
+
+
+def test_bloc_document_image_png(mod):
+    b = mod._bloc_document(_Fichier(b"\x89PNG\r\n", "plan.png", "image/png"))
+    assert b["type"] == "image"
+    assert b["source"]["media_type"] == "image/png"
+
+
+def test_bloc_document_jpg_par_extension(mod):
+    b = mod._bloc_document(_Fichier(b"\xff\xd8\xff", "photo.jpg", ""))
+    assert b["type"] == "image"
+    assert b["source"]["media_type"] == "image/jpeg"

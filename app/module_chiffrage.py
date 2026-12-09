@@ -4,6 +4,7 @@
 =============================================================================
 """
 
+import base64
 import json
 import hashlib
 import os
@@ -4270,6 +4271,18 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
 # ASSISTANT IA (copilote devis) — chat + outils branchés sur les fonctions métier
 # ----------------------------------------------------------------------------
 MODELE_ASSISTANT = "claude-haiku-5-5"
+# Lire un plan/document demande un modèle plus costaud (vision + raisonnement).
+MODELE_ASSISTANT_DOC = "claude-sonnet-5-5"
+
+SYSTEME_ASSISTANT = (
+    "Tu es l'assistant d'un logiciel de devis CVC / plomberie. Aide à construire le devis "
+    "EN COURS via les outils fournis. Parle français, sois concis et concret. Ne modifie "
+    "jamais un prix existant et ne supprime rien sans que l'utilisateur le demande "
+    "explicitement. Quand tu ajoutes une ligne, confirme-la en une phrase. Si un document ou "
+    "un plan est fourni, lis-le et propose les lignes de devis correspondantes (désignation, "
+    "unité, quantité, et prix si tu le connais via la bibliothèque) ; signale ce qui reste "
+    "incertain plutôt que d'inventer des quantités ou des prix."
+)
 
 OUTILS_ASSISTANT = [
     {"name": "rechercher_bibliotheque",
@@ -4415,6 +4428,51 @@ def _assistant_texte(contenu):
     return "\n".join(morceaux)
 
 
+def _bloc_document(fichier):
+    """Fichier uploadé (PDF ou image) -> bloc de contenu pour l'API Claude."""
+    try:
+        data = fichier.getvalue()
+    except Exception:
+        return None
+    b64 = base64.b64encode(data).decode("ascii")
+    nom = (getattr(fichier, "name", "") or "").lower()
+    type_mime = getattr(fichier, "type", "") or ""
+    if nom.endswith(".pdf") or type_mime == "application/pdf":
+        return {"type": "document",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": b64}}
+    if type_mime in ("image/png", "image/jpeg", "image/gif", "image/webp"):
+        media = type_mime
+    elif nom.endswith((".jpg", ".jpeg")):
+        media = "image/jpeg"
+    else:
+        media = "image/png"
+    return {"type": "image", "source": {"type": "base64", "media_type": media, "data": b64}}
+
+
+def _assistant_boucle(messages, cle, modele):
+    """Exécute la boucle d'outils sur `messages` (modifiée en place) et renvoie le texte
+    concaténé des réponses de l'assistant. Garde-fou : au plus 8 tours d'outils."""
+    import anthropic
+    client = anthropic.Anthropic(api_key=cle)
+    textes = []
+    for _ in range(8):
+        rep = client.messages.create(
+            model=modele, max_tokens=1024, system=SYSTEME_ASSISTANT,
+            tools=OUTILS_ASSISTANT, messages=messages)
+        messages.append({"role": "assistant", "content": rep.content})
+        for b in rep.content:
+            if getattr(b, "type", None) == "text" and getattr(b, "text", ""):
+                textes.append(b.text)
+        appels = [b for b in rep.content if getattr(b, "type", None) == "tool_use"]
+        if not appels:
+            break
+        messages.append({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": a.id,
+             "content": json.dumps(_assistant_executer(a.name, a.input), ensure_ascii=False)}
+            for a in appels]})
+    return "\n".join(textes)
+
+
 def _panneau_assistant(input_key="assistant_input"):
     """Panneau de chat réutilisable (page dédiée ET fenêtre dans le devis).
     Conversation partagée via la clé de session « assistant_chat »."""
@@ -4429,9 +4487,9 @@ def _panneau_assistant(input_key="assistant_input"):
         st.error("Le module `anthropic` n'est pas installé (ajoute-le à requirements.txt).")
         return
 
-    st.caption("🧪 **Bêta** — en test sur le compte admin uniquement. "
-               "Je peux chercher dans ta bibliothèque, **ajouter des lignes**, renseigner le client "
-               "et régler les options. Vérifie toujours les prix avant d'envoyer le devis.")
+    st.caption("🧪 **Bêta** — en test sur le compte admin uniquement. Je peux chercher dans ta "
+               "bibliothèque, **ajouter des lignes**, renseigner le client, régler les options, et "
+               "**lire un document ou un plan** pour en tirer le devis. Vérifie toujours les prix.")
     st.session_state.setdefault("assistant_chat", [])
 
     for m in st.session_state.assistant_chat:
@@ -4439,41 +4497,34 @@ def _panneau_assistant(input_key="assistant_input"):
         if txt and m["role"] in ("user", "assistant"):
             st.chat_message(m["role"]).write(txt)
 
-    saisie = st.chat_input("Ex. : ajoute un radiateur acier 1000W en quantité 3", key=input_key)
+    fichier = st.file_uploader("📎 Document ou plan (PDF / image) — optionnel",
+                               type=["pdf", "png", "jpg", "jpeg"], key=input_key + "_file")
+    saisie = st.chat_input("Ex. : « ajoute un radiateur 1000W ×3 » ou « fais le devis depuis ce plan »",
+                           key=input_key)
     if saisie:
-        # Pas de st.rerun() : il fermerait le dialog d'édition. On affiche les nouveaux
-        # messages en direct ; le reste de l'écran (lignes/totaux) se met à jour dans ce run,
-        # car ce panneau est rendu AVANT le tableau du devis.
-        st.chat_message("user").write(saisie)
-        st.session_state.assistant_chat.append({"role": "user", "content": saisie})
-        debut = len(st.session_state.assistant_chat)
-        client = anthropic.Anthropic(api_key=cle)
-        systeme = ("Tu es l'assistant d'un logiciel de devis CVC / plomberie. Aide à construire "
-                   "le devis EN COURS via les outils fournis. Parle français, sois concis et concret. "
-                   "Ne modifie jamais un prix existant et ne supprime rien sans que l'utilisateur le "
-                   "demande explicitement. Quand tu ajoutes une ligne, confirme-la en une phrase.")
+        # Pas de st.rerun() (fermerait le dialog d'édition) : on affiche en direct, et le
+        # reste de l'écran (lignes/totaux) se met à jour dans ce run (panneau rendu avant).
+        note = saisie + (f"\n\n📎 *{fichier.name}*" if fichier is not None else "")
+        st.chat_message("user").write(note)
+        reponse = ""
         try:
             with st.spinner("L'assistant réfléchit…"):
-                for _ in range(8):  # garde-fou : au plus 8 tours d'outils
-                    rep = client.messages.create(
-                        model=MODELE_ASSISTANT, max_tokens=1024, system=systeme,
-                        tools=OUTILS_ASSISTANT, messages=st.session_state.assistant_chat)
-                    st.session_state.assistant_chat.append(
-                        {"role": "assistant", "content": rep.content})
-                    appels = [b for b in rep.content if getattr(b, "type", None) == "tool_use"]
-                    if not appels:
-                        break
-                    st.session_state.assistant_chat.append({"role": "user", "content": [
-                        {"type": "tool_result", "tool_use_id": a.id,
-                         "content": json.dumps(_assistant_executer(a.name, a.input), ensure_ascii=False)}
-                        for a in appels]})
+                if fichier is not None:
+                    # Le document n'est envoyé QUE pour ce tour (hors historique persistant)
+                    # pour ne pas le renvoyer — et le payer — à chaque message suivant.
+                    bloc = _bloc_document(fichier)
+                    contenu = [{"type": "text", "text": saisie}] + ([bloc] if bloc else [])
+                    reponse = _assistant_boucle([{"role": "user", "content": contenu}],
+                                                cle, MODELE_ASSISTANT_DOC)
+                    st.session_state.assistant_chat.append({"role": "user", "content": note})
+                    st.session_state.assistant_chat.append({"role": "assistant", "content": reponse})
+                else:
+                    st.session_state.assistant_chat.append({"role": "user", "content": saisie})
+                    reponse = _assistant_boucle(st.session_state.assistant_chat, cle, MODELE_ASSISTANT)
         except Exception as exc:
             st.error(f"Erreur de l'assistant : {exc}")
-        for m in st.session_state.assistant_chat[debut:]:
-            if m["role"] == "assistant":
-                txt = _assistant_texte(m["content"])
-                if txt:
-                    st.chat_message("assistant").write(txt)
+        if reponse:
+            st.chat_message("assistant").write(reponse)
 
 
 def page_assistant():
