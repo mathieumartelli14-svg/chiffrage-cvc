@@ -63,12 +63,30 @@ rapide). Il faut `--e2e` / `-m e2e` pour les déclencher.
 structuré. C'est le point d'entrée que l'orchestrateur appellera tel quel
 (« lance les tests et dis-moi ce qui casse »), sans rien savoir du reste.
 
-## Reste à faire (incrément suivant)
+## Agent exploratoire (livré)
 
-**Agent IA exploratoire** : un agent (Claude) qui pilote le navigateur de façon
-autonome, enchaîne des actions imprévues et *juge* le résultat pour trouver des
-bugs *nouveaux*. Il réutilisera les mêmes primitives de pilotage que les E2E
-ci-dessus. C'est la seule brique de la phase 2 pas encore construite.
+Un moteur d'exploration autonome (`tests/e2e/explorer.py`) pilote l'app et, dès
+qu'une exception Streamlit apparaît, enregistre le bug **avec le parcours exact**
+qui y mène. Le moteur a un **cerveau branchable** :
+
+- **Monkey** (`cerveau_monkey`) — heuristique, **gratuit** (zéro token),
+  reproductible (seed). Défonce l'app au hasard pondéré pour trouver des crashes.
+  Tourne en CI. Lancement : il est inclus dans `pytest tests/e2e -m e2e`.
+
+- **IA** (`cerveau_ia`, fichier `cerveau_ia.py`) — **Claude pilote** : il choisit
+  des parcours cohérents et nouveaux pour atteindre des états que le hasard
+  n'atteint pas. **Opt-in**, jamais en CI. Garde-fous : Haiku 5.5 par défaut
+  (le moins cher), un appel court par étape (pas de transcript cumulatif), nombre
+  d'étapes = plafond d'appels. Lancement :
+
+  ```bat
+  set ANTHROPIC_API_KEY=sk-...
+  set EXPLORER_ETAPES=20
+  pytest tests\e2e\test_explorer_ia.py -m e2e -s
+  ```
+
+  Un plantage trouvé -> test rouge + parcours dans `rapport_exploration_ia.json`.
+  Ordre de grandeur de coût : quelques centimes pour 20 étapes en Haiku.
 
 ## CI
 

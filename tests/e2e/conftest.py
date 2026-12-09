@@ -103,24 +103,38 @@ def app_lancee():
         shutil.rmtree(travail, ignore_errors=True)
 
 
-def attendre_rerun(page, pause: float = 0.4):
-    """Attend la fin d'un rerun Streamlit (indicateur 'Running' retombé)."""
+def attendre_rerun(page, pause: float = 0.3):
+    """Attend la fin d'un rerun Streamlit, sans jamais bloquer longtemps.
+
+    On n'attend la disparition de l'indicateur « running » QUE s'il est apparu
+    (sinon on ne bloque pas 8 s pour rien à chaque étape).
+    """
     page.wait_for_timeout(int(pause * 1000))
     try:
-        page.wait_for_selector('[data-testid="stStatusWidget"]', state="detached", timeout=8000)
+        page.wait_for_selector('[data-testid="stStatusWidget"]', state="visible", timeout=400)
+        page.wait_for_selector('[data-testid="stStatusWidget"]', state="hidden", timeout=5000)
     except Exception:
         pass
-    page.wait_for_timeout(200)
+    page.wait_for_timeout(120)
 
 
 def sans_erreur(page) -> list:
-    """Renvoie la liste des messages d'exception Streamlit visibles (vide = OK)."""
+    """Renvoie la liste des vraies exceptions Streamlit visibles (vide = OK).
+
+    Strict : on ne flague QUE les plantages (stException / « encountered an error »),
+    pas les messages de validation normaux de l'app (st.warning / st.error métier).
+    """
     msgs = []
-    for sel in ['[data-testid="stException"]', '[data-testid="stAlert"]']:
-        for el in page.query_selector_all(sel):
-            txt = (el.text_content() or "")
-            if "Traceback" in txt or "encountered an error" in txt or "Error" in txt:
-                msgs.append(txt.strip()[:300])
+    for el in page.query_selector_all('[data-testid="stException"]'):
+        txt = (el.text_content() or "").strip()
+        if txt:
+            msgs.append(txt[:300])
+    # Bandeau générique Streamlit de crash (erreur masquée en prod).
+    for el in page.query_selector_all('[data-testid="stAlert"]'):
+        txt = (el.text_content() or "")
+        if "encountered an error" in txt or "StreamlitValueAssignmentNotAllowedError" in txt \
+                or "Traceback" in txt:
+            msgs.append(txt.strip()[:300])
     return msgs
 
 

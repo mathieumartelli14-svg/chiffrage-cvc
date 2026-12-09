@@ -5,3 +5,6 @@ pytest>=8.0
 # Après install : python -m playwright install chromium
 playwright>=1.47
 pytest-playwright>=0.5
+
+# Explorateur IA (opt-in) : Claude pilote l'exploration. Nécessite ANTHROPIC_API_KEY.
+anthropic>=0.40
