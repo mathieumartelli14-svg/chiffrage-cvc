@@ -84,3 +84,55 @@ def test_definir_options_tva_invalide(mod, monkeypatch):
     r = mod._assistant_executer("definir_options", {"tva": 7.0})
     assert "erreur" in r
     assert "nd_tva" not in mod.st.session_state  # rien appliqué
+
+
+def test_recap_donne_tva_et_ttc(mod, monkeypatch):
+    ss = _SS()
+    monkeypatch.setattr(mod.st, "session_state", ss)
+    mod._assistant_executer("ajouter_ligne", {"designation": "X", "quantite": 1, "prix_unitaire": 100})
+    ss["nd_tva"] = 20.0
+    r = mod._assistant_executer("recapituler_devis", {})
+    assert r["total_ht"] == 100.0
+    assert r["montant_tva"] == 20.0
+    assert r["total_ttc"] == 120.0
+
+
+# ---- Contexte ÉDITION : les outils doivent viser le devis en cours d'édition ----
+
+def _etat_edition(mod, lignes):
+    df = mod._df_edition(lignes)
+    return {"df": df, "version": 0, "jeton": "x", "rec": {}, "date_modif": "",
+            "lignes_illisibles": False, "tva_hors_liste": False}
+
+
+def test_ajouter_ligne_vise_le_devis_en_edition(mod, monkeypatch):
+    ss = _SS()
+    ss["ed_etat"] = _etat_edition(mod, [{"designation": "A", "unite": "u",
+                                         "quantite": 1, "prix_unitaire": 10}])
+    monkeypatch.setattr(mod.st, "session_state", ss)
+    r = mod._assistant_executer("ajouter_ligne",
+                                {"designation": "Ligne IA", "quantite": 2, "prix_unitaire": 50})
+    assert r["contexte"] == "edition"
+    assert "Ligne IA" in list(ss["ed_etat"]["df"]["designation"])
+    # le NOUVEAU devis ne doit surtout pas avoir été touché
+    assert not ss.get("devis_lignes")
+
+
+def test_definir_options_en_edition_vise_les_cles_ed(mod, monkeypatch):
+    ss = _SS()
+    ss["ed_etat"] = _etat_edition(mod, [{"designation": "A", "unite": "u",
+                                         "quantite": 1, "prix_unitaire": 10}])
+    monkeypatch.setattr(mod.st, "session_state", ss)
+    mod._assistant_executer("definir_options", {"tva": 10.0, "marge": 5})
+    assert ss["ed_tva"] == 10.0 and ss["ed_marge"] == 5
+    assert "nd_tva" not in ss  # pas le nouveau devis
+
+
+def test_definir_client_en_edition_vise_ed_client_nom(mod, monkeypatch):
+    ss = _SS()
+    ss["ed_etat"] = _etat_edition(mod, [{"designation": "A", "unite": "u",
+                                         "quantite": 1, "prix_unitaire": 10}])
+    monkeypatch.setattr(mod.st, "session_state", ss)
+    mod._assistant_executer("definir_client", {"nom": "Client Edit"})
+    assert ss["ed_client_nom"] == "Client Edit"
+    assert "f_client_nom" not in ss

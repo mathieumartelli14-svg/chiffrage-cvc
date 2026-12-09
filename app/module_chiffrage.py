@@ -3335,6 +3335,10 @@ def dialog_modifier_devis(numero, taux_horaire):
         st.warning(f"TVA enregistrée ({_num(rec.get('tva_pct')):g} %) hors liste autorisée : "
                    "remplacée par 20 %, vérifie avant d'enregistrer.")
 
+    # ---- Assistant IA (fenêtre dans le devis en édition) ----
+    with st.expander("🤖 Assistant IA — demande-lui de modifier ce devis"):
+        _panneau_assistant(input_key="ed_assistant_input")
+
     # ---- En-tête ----
     c1, c2 = st.columns([2, 1])
     client_nom = c1.text_input("Client", key="ed_client_nom")
@@ -4300,9 +4304,16 @@ OUTILS_ASSISTANT = [
 
 
 def _assistant_executer(nom, args):
-    """Aiguille un appel d'outil vers les fonctions métier. Actions additives /
-    lecture seule uniquement (copilote) : pas de modif de prix existant ni de suppression."""
+    """Aiguille un appel d'outil vers les fonctions métier, SELON LE CONTEXTE :
+    devis en ÉDITION (ed_etat présent) ou NOUVEAU devis. Actions additives /
+    lecture seule (copilote) : pas de modif de prix existant ni de suppression."""
     args = args or {}
+    etat = st.session_state.get("ed_etat")           # None = nouveau devis ; dict = édition
+    en_edition = etat is not None
+    pref = "ed_" if en_edition else "nd_"
+    cle_client = "ed_client_nom" if en_edition else "f_client_nom"
+    cle_adresse = "ed_client_adresse" if en_edition else "f_client_adresse"
+
     if nom == "rechercher_bibliotheque":
         biblio = charger_bibliotheque()
         t = (args.get("terme") or "").lower()
@@ -4312,27 +4323,51 @@ def _assistant_executer(nom, args):
                for i in biblio.index
                if t in str(biblio.loc[i, "designation"]).lower()][:10]
         return {"resultats": res}
+
     if nom == "ajouter_ligne":
-        ligne = {"_id": pysecrets.token_hex(4), "groupe": "",
-                 "designation": _texte(args.get("designation")),
-                 "unite": _texte(args.get("unite")) or "u",
-                 "quantite": _num(args.get("quantite"), 1),
-                 "prix_unitaire": _num(args.get("prix_unitaire"), 0.0),
+        designation = _texte(args.get("designation"))
+        unite = _texte(args.get("unite")) or "u"
+        quantite = _num(args.get("quantite"), 1)
+        prix = _num(args.get("prix_unitaire"), 0.0)
+        if en_edition:
+            df = etat["df"]
+            ordre = (_num(df["ordre"].max()) + 1) if len(df) else 1
+            nouvelle = {"_id": pysecrets.token_hex(4), "ordre": ordre, "groupe": "",
+                        "designation": designation, "unite": unite,
+                        "quantite": quantite, "prix_unitaire": prix,
+                        "option": False, "mo_active": True}
+            _figer_edition(etat, pd.concat([df, pd.DataFrame([nouvelle])], ignore_index=True))
+            return {"ok": True, "ligne_ajoutee": designation, "contexte": "edition"}
+        ligne = {"_id": pysecrets.token_hex(4), "groupe": "", "designation": designation,
+                 "unite": unite, "quantite": quantite, "prix_unitaire": prix,
                  "option": False, "mo_active": True}
         st.session_state.devis_lignes = st.session_state.get("devis_lignes", []) + [ligne]
-        return {"ok": True, "ligne_ajoutee": ligne["designation"]}
+        return {"ok": True, "ligne_ajoutee": designation, "contexte": "nouveau"}
+
     if nom == "recapituler_devis":
-        lignes = st.session_state.get("devis_lignes", [])
-        tot = calculer_totaux(lignes)
-        return {"nb_lignes": len(lignes),
+        if en_edition:
+            lignes, _err = lignes_depuis_editeur(etat["df"])
+        else:
+            lignes = st.session_state.get("devis_lignes", [])
+        tva = _num(st.session_state.get(pref + "tva"))
+        marge = _num(st.session_state.get(pref + "marge"))
+        rtype = st.session_state.get(pref + "remise_type", "%")
+        rval = _num(st.session_state.get(pref + "remise_valeur"))
+        tot = calculer_totaux(lignes, marge, tva, rtype, rval)
+        return {"contexte": "edition" if en_edition else "nouveau",
+                "nb_lignes": len(lignes),
                 "lignes": [{"designation": l.get("designation"), "quantite": l.get("quantite"),
                             "prix_unitaire": l.get("prix_unitaire")} for l in lignes],
-                "total_ht": round(_num(tot.get("total_ht")), 2)}
+                "total_ht": round(_num(tot.get("total_ht")), 2),
+                "montant_tva": round(_num(tot.get("montant_tva")), 2),
+                "total_ttc": round(_num(tot.get("total_ttc")), 2)}
+
     if nom == "definir_client":
-        st.session_state["f_client_nom"] = _texte(args.get("nom"))
+        st.session_state[cle_client] = _texte(args.get("nom"))
         if args.get("adresse") is not None:
-            st.session_state["f_client_adresse"] = _texte(args.get("adresse"))
+            st.session_state[cle_adresse] = _texte(args.get("adresse"))
         return {"ok": True, "client": _texte(args.get("nom"))}
+
     if nom == "definir_options":
         applique = {}
         if args.get("tva") is not None:
@@ -4340,19 +4375,20 @@ def _assistant_executer(nom, args):
             if tva not in TVA_AUTORISEES:
                 return {"erreur": f"TVA {tva:g} non autorisée. Valeurs possibles : "
                                   f"{[float(v) for v in TVA_AUTORISEES]}"}
-            st.session_state["nd_tva"] = tva
+            st.session_state[pref + "tva"] = tva
             applique["tva"] = tva
         if args.get("marge") is not None:
-            st.session_state["nd_marge"] = _num(args.get("marge"))
+            st.session_state[pref + "marge"] = _num(args.get("marge"))
             applique["marge"] = _num(args.get("marge"))
         if args.get("remise_type") is not None:
             rt = "€" if args.get("remise_type") == "€" else "%"
-            st.session_state["nd_remise_type"] = rt
+            st.session_state[pref + "remise_type"] = rt
             applique["remise_type"] = rt
         if args.get("remise_valeur") is not None:
-            st.session_state["nd_remise_valeur"] = _num(args.get("remise_valeur"))
+            st.session_state[pref + "remise_valeur"] = _num(args.get("remise_valeur"))
             applique["remise_valeur"] = _num(args.get("remise_valeur"))
         return {"ok": True, "applique": applique}
+
     return {"erreur": f"outil inconnu : {nom}"}
 
 
@@ -4402,7 +4438,12 @@ def _panneau_assistant(input_key="assistant_input"):
 
     saisie = st.chat_input("Ex. : ajoute un radiateur acier 1000W en quantité 3", key=input_key)
     if saisie:
+        # Pas de st.rerun() : il fermerait le dialog d'édition. On affiche les nouveaux
+        # messages en direct ; le reste de l'écran (lignes/totaux) se met à jour dans ce run,
+        # car ce panneau est rendu AVANT le tableau du devis.
+        st.chat_message("user").write(saisie)
         st.session_state.assistant_chat.append({"role": "user", "content": saisie})
+        debut = len(st.session_state.assistant_chat)
         client = anthropic.Anthropic(api_key=cle)
         systeme = ("Tu es l'assistant d'un logiciel de devis CVC / plomberie. Aide à construire "
                    "le devis EN COURS via les outils fournis. Parle français, sois concis et concret. "
@@ -4425,7 +4466,11 @@ def _panneau_assistant(input_key="assistant_input"):
                         for a in appels]})
         except Exception as exc:
             st.error(f"Erreur de l'assistant : {exc}")
-        st.rerun()
+        for m in st.session_state.assistant_chat[debut:]:
+            if m["role"] == "assistant":
+                txt = _assistant_texte(m["content"])
+                if txt:
+                    st.chat_message("assistant").write(txt)
 
 
 def page_assistant():
