@@ -1,0 +1,59 @@
+"""Tests des outils de l'assistant IA (copilote devis).
+
+On teste l'EXÉCUTION des outils (ce que l'IA déclenche), pas l'appel à l'API :
+ajout de ligne, récap, recherche. Le dialogue réel avec Claude se teste à part,
+avec une vraie clé.
+"""
+
+
+class _SS(dict):
+    """Faux st.session_state : accès attribut ET clé (comme Streamlit)."""
+
+    def __getattr__(self, k):
+        try:
+            return self[k]
+        except KeyError:
+            raise AttributeError(k)
+
+    def __setattr__(self, k, v):
+        self[k] = v
+
+
+def test_outils_bien_formes(mod):
+    noms = [o["name"] for o in mod.OUTILS_ASSISTANT]
+    assert noms == list(dict.fromkeys(noms)), "noms d'outils en double"
+    for o in mod.OUTILS_ASSISTANT:
+        assert "name" in o and "description" in o and "input_schema" in o
+
+
+def test_ajouter_ligne_et_recap(mod, monkeypatch):
+    monkeypatch.setattr(mod.st, "session_state", _SS())
+    vide = mod._assistant_executer("recapituler_devis", {})
+    assert vide["nb_lignes"] == 0
+    assert vide["total_ht"] == 0.0
+
+    r = mod._assistant_executer("ajouter_ligne", {
+        "designation": "Radiateur acier 1000W", "unite": "u",
+        "quantite": 3, "prix_unitaire": 120.0})
+    assert r["ok"] is True
+
+    lignes = mod.st.session_state["devis_lignes"]
+    assert len(lignes) == 1
+    assert lignes[0]["designation"] == "Radiateur acier 1000W"
+    assert lignes[0]["quantite"] == 3
+    assert isinstance(lignes[0]["_id"], str) and lignes[0]["_id"]
+
+    recap = mod._assistant_executer("recapituler_devis", {})
+    assert recap["nb_lignes"] == 1
+    assert recap["total_ht"] == 360.0  # 3 x 120
+
+
+def test_recherche_bibliotheque_ne_plante_pas(mod, monkeypatch):
+    monkeypatch.setattr(mod.st, "session_state", _SS())
+    res = mod._assistant_executer("rechercher_bibliotheque", {"terme": "radiateur"})
+    assert "resultats" in res and isinstance(res["resultats"], list)
+
+
+def test_outil_inconnu_renvoie_une_erreur(mod, monkeypatch):
+    monkeypatch.setattr(mod.st, "session_state", _SS())
+    assert "erreur" in mod._assistant_executer("nimporte_quoi", {})

@@ -4255,6 +4255,135 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
 
 
 # ----------------------------------------------------------------------------
+# ASSISTANT IA (copilote devis) — chat + outils branchés sur les fonctions métier
+# ----------------------------------------------------------------------------
+MODELE_ASSISTANT = "claude-haiku-5-5"
+
+OUTILS_ASSISTANT = [
+    {"name": "rechercher_bibliotheque",
+     "description": "Cherche des ouvrages dans la bibliothèque de prix de l'utilisateur.",
+     "input_schema": {"type": "object",
+                      "properties": {"terme": {"type": "string",
+                                               "description": "mot-clé à chercher dans les désignations"}},
+                      "required": ["terme"]}},
+    {"name": "ajouter_ligne",
+     "description": "Ajoute une ligne au devis en cours de saisie.",
+     "input_schema": {"type": "object",
+                      "properties": {"designation": {"type": "string"},
+                                     "unite": {"type": "string"},
+                                     "quantite": {"type": "number"},
+                                     "prix_unitaire": {"type": "number"}},
+                      "required": ["designation", "quantite"]}},
+    {"name": "recapituler_devis",
+     "description": "Donne les lignes et le total HT du devis en cours.",
+     "input_schema": {"type": "object", "properties": {}}},
+]
+
+
+def _assistant_executer(nom, args):
+    """Aiguille un appel d'outil vers les fonctions métier. Actions additives /
+    lecture seule uniquement (copilote) : pas de modif de prix existant ni de suppression."""
+    args = args or {}
+    if nom == "rechercher_bibliotheque":
+        biblio = charger_bibliotheque()
+        t = (args.get("terme") or "").lower()
+        res = [{"designation": _texte(biblio.loc[i, "designation"]),
+                "unite": _texte(biblio.loc[i, "unite"]),
+                "prix_fourniture": _num(biblio.loc[i, "prix_fourniture"])}
+               for i in biblio.index
+               if t in str(biblio.loc[i, "designation"]).lower()][:10]
+        return {"resultats": res}
+    if nom == "ajouter_ligne":
+        ligne = {"_id": pysecrets.token_hex(4), "groupe": "",
+                 "designation": _texte(args.get("designation")),
+                 "unite": _texte(args.get("unite")) or "u",
+                 "quantite": _num(args.get("quantite"), 1),
+                 "prix_unitaire": _num(args.get("prix_unitaire"), 0.0),
+                 "option": False, "mo_active": True}
+        st.session_state.devis_lignes = st.session_state.get("devis_lignes", []) + [ligne]
+        return {"ok": True, "ligne_ajoutee": ligne["designation"]}
+    if nom == "recapituler_devis":
+        lignes = st.session_state.get("devis_lignes", [])
+        tot = calculer_totaux(lignes)
+        return {"nb_lignes": len(lignes),
+                "lignes": [{"designation": l.get("designation"), "quantite": l.get("quantite"),
+                            "prix_unitaire": l.get("prix_unitaire")} for l in lignes],
+                "total_ht": round(_num(tot.get("total_ht")), 2)}
+    return {"erreur": f"outil inconnu : {nom}"}
+
+
+def _assistant_cle_api():
+    try:
+        return st.secrets["ANTHROPIC_API_KEY"]
+    except Exception:
+        return os.environ.get("ANTHROPIC_API_KEY")
+
+
+def _assistant_texte(contenu):
+    """Extrait le texte d'un message (str ou liste de blocs SDK/dict)."""
+    if isinstance(contenu, str):
+        return contenu
+    morceaux = []
+    for b in contenu or []:
+        t = getattr(b, "text", None)
+        if t is None and isinstance(b, dict) and b.get("type") == "text":
+            t = b.get("text")
+        if t:
+            morceaux.append(t)
+    return "\n".join(morceaux)
+
+
+def page_assistant():
+    st.markdown("#### 🤖 Assistant devis")
+    cle = _assistant_cle_api()
+    if not cle:
+        st.info("Ajoute ta clé API Anthropic dans les secrets (ANTHROPIC_API_KEY) "
+                "pour activer l'assistant.")
+        return
+    try:
+        import anthropic
+    except Exception:
+        st.error("Le module `anthropic` n'est pas installé (ajoute-le à requirements.txt).")
+        return
+
+    st.caption("Je peux chercher dans ta bibliothèque, **ajouter des lignes** au devis en cours "
+               "et faire le récap. Vérifie toujours les prix avant d'envoyer le devis.")
+    st.session_state.setdefault("assistant_chat", [])
+
+    for m in st.session_state.assistant_chat:
+        txt = _assistant_texte(m.get("content"))
+        if txt and m["role"] in ("user", "assistant"):
+            st.chat_message(m["role"]).write(txt)
+
+    saisie = st.chat_input("Ex. : ajoute un radiateur acier 1000W en quantité 3")
+    if saisie:
+        st.session_state.assistant_chat.append({"role": "user", "content": saisie})
+        client = anthropic.Anthropic(api_key=cle)
+        systeme = ("Tu es l'assistant d'un logiciel de devis CVC / plomberie. Aide à construire "
+                   "le devis EN COURS via les outils fournis. Parle français, sois concis et concret. "
+                   "Ne modifie jamais un prix existant et ne supprime rien sans que l'utilisateur le "
+                   "demande explicitement. Quand tu ajoutes une ligne, confirme-la en une phrase.")
+        try:
+            with st.spinner("L'assistant réfléchit…"):
+                for _ in range(8):  # garde-fou : au plus 8 tours d'outils
+                    rep = client.messages.create(
+                        model=MODELE_ASSISTANT, max_tokens=1024, system=systeme,
+                        tools=OUTILS_ASSISTANT, messages=st.session_state.assistant_chat)
+                    st.session_state.assistant_chat.append(
+                        {"role": "assistant", "content": rep.content})
+                    appels = [b for b in rep.content if getattr(b, "type", None) == "tool_use"]
+                    if not appels:
+                        break
+                    st.session_state.assistant_chat.append({"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": a.id,
+                         "content": json.dumps(_assistant_executer(a.name, a.input), ensure_ascii=False)}
+                        for a in appels]})
+        except Exception as exc:
+            st.error(f"Erreur de l'assistant : {exc}")
+        st.rerun()
+
+
+# ----------------------------------------------------------------------------
 # INTERFACE
 # ----------------------------------------------------------------------------
 def main():
@@ -4797,8 +4926,9 @@ def main():
     p_entreprise = st.Page(page_entreprise, title="Mon entreprise", icon="🏢", url_path="mon-entreprise")
     p_comptes = st.Page(page_comptes, icon="🔑", url_path="comptes",
                         title="Comptes utilisateurs" if est_admin else "Mon mot de passe")
+    p_assistant = st.Page(page_assistant, title="Assistant", icon="🤖", url_path="assistant")
     page = st.navigation({"": [p_accueil],
-                          "Devis & factures": [p_devis_hub, p_factures],
+                          "Devis & factures": [p_devis_hub, p_assistant, p_factures],
                           "Carnet": [p_clients, p_prix],
                           "Réglages": [p_entreprise, p_comptes]})
     support = _texte(st.session_state.get("support_owner")) if est_admin else ""
