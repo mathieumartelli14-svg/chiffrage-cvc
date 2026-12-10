@@ -2781,6 +2781,24 @@ def desactiver_utilisateur(identifiant: str, actif: bool):
                     {"a": actif, "i": (identifiant or "").strip().lower()})
 
 
+def supprimer_utilisateur(identifiant: str) -> bool:
+    """Supprime le compte (ligne utilisateurs). Ne supprime PAS les données
+    rattachées à cet owner (devis, clients, bibliothèque) : elles restent en
+    base mais deviennent inaccessibles sans compte. Suppression de compte
+    uniquement, volontairement non destructive pour les données."""
+    identifiant = (identifiant or "").strip().lower()
+    if not identifiant:
+        return False
+    try:
+        eng = get_engine()
+        with eng.begin() as con:
+            con.execute(text("DELETE FROM utilisateurs WHERE identifiant = :i"),
+                        {"i": identifiant})
+        return True
+    except Exception:
+        return False
+
+
 def authentifier(identifiant: str, mot_de_passe: str) -> bool:
     identifiant = (identifiant or "").strip().lower()
     eng = get_engine()
@@ -2793,7 +2811,17 @@ def authentifier(identifiant: str, mot_de_passe: str) -> bool:
         return False
     if not row or not row[1]:
         return False
-    return verifier_mdp(mot_de_passe, row[0])
+    if not verifier_mdp(mot_de_passe, row[0]):
+        return False
+    # Abonnement : date d'expiration dépassée => accès bloqué
+    try:
+        exp = _reglage_lire(identifiant, "expiration")
+        if exp and exp[0]:
+            if date.fromisoformat(str(exp[0])[:10]) < date.today():
+                return False
+    except Exception:
+        pass
+    return True
 
 
 def check_password():
@@ -2903,6 +2931,83 @@ def panneau_comptes(zone=None):
                 _reinitialiser_devis()   # repart d'un devis vierge, numéro du compte consulté
                 st.session_state["flash"] = f"Mode support activé : compte « {cible_sup} »."
                 st.rerun()
+
+            st.divider()
+            st.markdown("**⚙️ Gérer un compte**")
+            st.caption("Cycle de vie du compte, assistant IA dédié et abonnement. "
+                       "« Suspendre » ou une date d'expiration dépassée bloquent la connexion ; "
+                       "le plan est un simple statut indicatif.")
+            infos = {u["identifiant"]: u for u in lister_utilisateurs()}
+            cible_g = st.selectbox("Compte à gérer", comptes, key="adm_gerer")
+            if cible_g:
+                u = infos.get(cible_g, {})
+                col_a, col_b = st.columns(2)
+                with col_a:
+                    actif = st.checkbox("Compte actif (décocher = suspendre)",
+                                        value=bool(u.get("actif", True)),
+                                        key=f"adm_actif_{cible_g}")
+                with col_b:
+                    plan_row = _reglage_lire(cible_g, "plan")
+                    plan_actuel = plan_row[0] if (plan_row and plan_row[0]) else "essai"
+                    plans = ["essai", "payant", "suspendu"]
+                    idx_p = plans.index(plan_actuel) if plan_actuel in plans else 0
+                    plan = st.selectbox("Plan / abonnement", plans, index=idx_p,
+                                        key=f"adm_plan_{cible_g}")
+
+                st.markdown("_Assistant IA de ce compte_")
+                assist_perso = _assistant_actif_client(cible_g)
+                opts = ["Réglage global", "Activé", "Désactivé"]
+                idx_a = 1 if assist_perso is True else (2 if assist_perso is False else 0)
+                choix_assist = st.radio("Assistant IA", opts, index=idx_a, horizontal=True,
+                                        key=f"adm_assist_{cible_g}",
+                                        label_visibility="collapsed")
+                bud_row = _reglage_lire(cible_g, "assistant_budget")
+                try:
+                    bud_val = float(bud_row[0]) if (bud_row and bud_row[0]) else ASSISTANT_BUDGET_MOIS_EUR
+                except Exception:
+                    bud_val = ASSISTANT_BUDGET_MOIS_EUR
+                budget = st.number_input("Budget mensuel assistant (€)", min_value=0.0,
+                                         value=float(bud_val), step=1.0,
+                                         key=f"adm_budget_{cible_g}")
+
+                exp_row = _reglage_lire(cible_g, "expiration")
+                a_exp = bool(exp_row and exp_row[0])
+                avec_exp = st.checkbox("Définir une date d'expiration", value=a_exp,
+                                       key=f"adm_hasexp_{cible_g}")
+                exp_date = None
+                if avec_exp:
+                    try:
+                        defaut = (date.fromisoformat(str(exp_row[0])[:10]) if a_exp
+                                  else date.today() + timedelta(days=365))
+                    except Exception:
+                        defaut = date.today() + timedelta(days=365)
+                    exp_date = st.date_input("Expire le", value=defaut, key=f"adm_exp_{cible_g}")
+
+                if st.button("💾 Enregistrer les réglages", key=f"adm_save_{cible_g}"):
+                    desactiver_utilisateur(cible_g, actif)
+                    _reglage_ecrire(cible_g, "plan", valeur=plan)
+                    if choix_assist == "Activé":
+                        _reglage_ecrire(cible_g, "assistant_actif", valeur="1")
+                    elif choix_assist == "Désactivé":
+                        _reglage_ecrire(cible_g, "assistant_actif", valeur="0")
+                    else:
+                        _reglage_ecrire(cible_g, "assistant_actif", valeur="")
+                    _reglage_ecrire(cible_g, "assistant_budget", valeur=str(budget))
+                    _reglage_ecrire(cible_g, "expiration",
+                                    valeur=(exp_date.isoformat() if (avec_exp and exp_date) else ""))
+                    st.success(f"Réglages du compte « {cible_g} » enregistrés.")
+
+                st.markdown("_Zone sensible_")
+                conf = st.checkbox(f"Je confirme vouloir supprimer le compte « {cible_g} »",
+                                   key=f"adm_delconf_{cible_g}")
+                if st.button("🗑️ Supprimer définitivement ce compte",
+                             key=f"adm_del_{cible_g}", disabled=not conf):
+                    if supprimer_utilisateur(cible_g):
+                        st.success(f"Compte « {cible_g} » supprimé. Ses données restent en "
+                                   "base mais ne sont plus accessibles sans compte.")
+                        st.rerun()
+                    else:
+                        st.error("Suppression impossible.")
 
             st.divider()
             st.markdown("**Comptes existants**")
@@ -4349,9 +4454,27 @@ def _assistant_clients_actif() -> bool:
         return False
 
 
+def _assistant_actif_client(owner: str):
+    """Réglage par client « assistant_actif » : True/False si défini pour ce
+    compte, None si non défini (on retombe alors sur le réglage global)."""
+    try:
+        row = _reglage_lire(owner, "assistant_actif")
+        if row and row[0] in ("0", "1"):
+            return row[0] == "1"
+    except Exception:
+        pass
+    return None
+
+
 def _assistant_visible() -> bool:
-    """Qui voit l'assistant : l'admin toujours ; les clients seulement si activé."""
-    return bool(st.session_state.get("is_admin")) or _assistant_clients_actif()
+    """Qui voit l'assistant : l'admin toujours ; un client selon son réglage
+    propre s'il est défini, sinon selon le réglage global admin."""
+    if st.session_state.get("is_admin"):
+        return True
+    perso = _assistant_actif_client(_owner())
+    if perso is not None:
+        return perso
+    return _assistant_clients_actif()
 
 OUTILS_ASSISTANT = [
     {"name": "rechercher_bibliotheque",
