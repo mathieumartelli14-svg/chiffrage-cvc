@@ -3556,10 +3556,9 @@ def dialog_modifier_devis(numero, taux_horaire):
     maj = editeur_mise_en_forme_ligne(
         list(zip(edite["_id"].tolist(), edite["designation"].tolist())), "ed")
     if maj:
-        cid, desig = maj
-        masque = edite["_id"] == cid
-        if masque.any():
-            edite.loc[masque, "designation"] = desig
+        pos, _cid, desig = maj
+        if 0 <= pos < len(edite):            # application par POSITION (ligne exacte)
+            edite.iloc[pos, edite.columns.get_loc("designation")] = desig
             _figer_edition(etat, edite)
             st.rerun(scope="fragment")
 
@@ -4127,25 +4126,53 @@ def _editeur_bloc(legende, courant_html, cle):
     return st.text_area(legende, value=_sans_html(courant_html), key=cle + "_ta", height=80)
 
 
+def _candidats_format(designations):
+    """(position, identifiant, texte) pour chaque ligne non vide. La position est
+    l'indice RÉEL dans `designations` : elle reste distincte même si deux lignes
+    partagent le même identifiant (vide ou identique)."""
+    return [(pos, cle, t) for pos, (cle, t) in enumerate(designations) if _texte(t)]
+
+
 def editeur_mise_en_forme_ligne(designations, prefixe):
     """Mise en forme d'UNE désignation. Barre d'outils façon Word (Quill) si le module est
     disponible, sinon repli sur l'éditeur par sélection de mots (toujours fonctionnel). Rendu
-    identique sur le PDF et l'Excel. `designations` : liste de (identifiant, texte_balisé).
-    Retourne (identifiant, nouveau_texte_balisé) au changement, sinon None."""
+    identique sur le PDF et l'Excel. `designations` : liste de (identifiant, texte_balisé),
+    DANS L'ORDRE des lignes de l'appelant.
+
+    Renvoie (position, identifiant, nouveau_texte) au changement, sinon None.
+    La POSITION (indice dans `designations`) est l'info qui fait foi : l'appelant applique
+    la mise en forme sur CETTE ligne précise. On ne se repose plus sur l'unicité de
+    l'`_id` (deux lignes pouvant partager un id vide/identique faisaient appliquer la
+    mise en forme sur la mauvaise ligne)."""
     with st.expander("✍️ Mettre en forme une désignation (gras / italique / souligné)"):
-        candidates = [(i, t) for i, t in designations if _texte(t)]
+        candidates = _candidats_format(designations)
         if not candidates:
             st.caption("Ajoute d'abord une ligne avec une désignation.")
             return None
-        libelles = {i: (_carte_format(t)[0][:60] or "(vide)") for i, t in candidates}
-        cid = st.selectbox("Quelle ligne mettre en forme ?", [i for i, _ in candidates],
-                           format_func=lambda i: libelles.get(i, str(i)), key=f"{prefixe}_fmt_sel")
-        courant = _texte(dict(candidates).get(cid, ""))
+        libelles = {pos: (_carte_format(t)[0][:60] or "(vide)") for pos, _, t in candidates}
+        opts = [pos for pos, _, _ in candidates]
+        k_sel = f"{prefixe}_fmt_sel"
+        # Préselection sûre : si la valeur mémorisée ne fait plus partie des options
+        # (ligne supprimée / réordonnée), on retombe sur la première — sans planter.
+        if st.session_state.get(k_sel) not in opts:
+            st.session_state[k_sel] = opts[0]
+        pos = st.selectbox("Quelle ligne mettre en forme ?", opts,
+                           format_func=lambda p: libelles.get(p, str(p)), key=k_sel)
+        cle, courant = next(((c, _texte(t)) for p, c, t in candidates if p == pos),
+                            (None, ""))
+        # Identité unique par POSITION pour l'éditeur (évite toute collision d'état si
+        # deux lignes ont le même id/texte).
+        ident_editeur = f"{pos}:{cle}"
         if _rich_component is not None:
-            return _editeur_wysiwyg_ligne(cid, courant, prefixe)
-        if _QUILL_OK:
-            return _editeur_quill_ligne(cid, courant, prefixe)
-        return _editeur_clic_ligne(cid, courant, prefixe)
+            res = _editeur_wysiwyg_ligne(ident_editeur, courant, prefixe)
+        elif _QUILL_OK:
+            res = _editeur_quill_ligne(ident_editeur, courant, prefixe)
+        else:
+            res = _editeur_clic_ligne(ident_editeur, courant, prefixe)
+        if res is None:
+            return None
+        _, desig = res
+        return (pos, cle, desig)
 
 
 def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
@@ -4277,10 +4304,9 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
 
     maj = editeur_mise_en_forme_ligne([(lg.get("_id"), lg.get("designation")) for lg in lignes], "nd")
     if maj:
-        cid, desig = maj
-        for lg in lignes:
-            if lg.get("_id") == cid:
-                lg["designation"] = desig
+        pos, _cid, desig = maj
+        if 0 <= pos < len(lignes):           # application par POSITION (ligne exacte)
+            lignes[pos]["designation"] = desig
         st.session_state.devis_lignes = lignes
         _bump_grille()
         st.rerun()
