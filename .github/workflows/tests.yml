@@ -96,3 +96,33 @@ jobs:
             --title "🔴 E2E en échec (run planifié du $(date +%F))" \
             --body-file rapport_e2e.md \
             --label "bug" || true
+
+  explorer-ia:
+    # Nocturne / à la demande uniquement (coûte des tokens), et seulement si le secret existe.
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      EXPLORER_ETAPES: "15"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Dépendances
+        if: ${{ env.ANTHROPIC_API_KEY != '' }}
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+      - name: Navigateur Playwright
+        if: ${{ env.ANTHROPIC_API_KEY != '' }}
+        run: python -m playwright install --with-deps chromium
+      - name: Exploration IA
+        if: ${{ env.ANTHROPIC_API_KEY != '' }}
+        run: python tests/run_tests.py --e2e || true
+      - name: Pas de clé API
+        if: ${{ env.ANTHROPIC_API_KEY == '' }}
+        run: echo "ANTHROPIC_API_KEY absente, exploration IA dormante (ajoute le secret GitHub)."
