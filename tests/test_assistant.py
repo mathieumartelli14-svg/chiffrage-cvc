@@ -244,3 +244,39 @@ def test_suppression_en_edition_applique_sur_le_df(mod, monkeypatch):
     mod._assistant_appliquer_pending(ss["assistant_pending"][0])
     ids = list(ss["ed_etat"]["df"]["_id"])
     assert "idA" not in ids and "idB" in ids
+
+
+# ---- Devis complet depuis un document : lot proposé + validation ----
+
+def test_proposer_lignes_stocke_un_lot_sans_appliquer(mod, monkeypatch):
+    ss = _SS()
+    monkeypatch.setattr(mod.st, "session_state", ss)
+    r = mod._assistant_executer("proposer_lignes", {"lignes": [
+        {"designation": "Radiateur", "unite": "u", "quantite": 3, "prix_unitaire": 120},
+        {"designation": "Mise en service", "quantite": 1}]})
+    assert r.get("en_attente") is True and r["nb"] == 2
+    assert not ss.get("devis_lignes")                      # rien appliqué
+    assert ss["assistant_pending"][0]["type"] == "ajout_lot"
+
+
+def test_valider_lot_ajoute_toutes_les_lignes(mod, monkeypatch):
+    ss = _SS()
+    monkeypatch.setattr(mod.st, "session_state", ss)
+    mod._assistant_executer("proposer_lignes", {"lignes": [
+        {"designation": "A", "quantite": 1, "prix_unitaire": 10},
+        {"designation": "B", "quantite": 2, "prix_unitaire": 20}]})
+    mod._assistant_appliquer_pending(ss["assistant_pending"][0])
+    assert [l["designation"] for l in ss["devis_lignes"]] == ["A", "B"]
+    assert ss["devis_lignes"][1]["quantite"] == 2
+
+
+def test_valider_lot_en_edition(mod, monkeypatch):
+    ss = _SS()
+    ss["ed_etat"] = _etat_edition(mod, [
+        {"_id": "id0", "designation": "Existant", "unite": "u", "quantite": 1, "prix_unitaire": 5}])
+    monkeypatch.setattr(mod.st, "session_state", ss)
+    mod._assistant_executer("proposer_lignes", {"lignes": [
+        {"designation": "Nouvelle", "quantite": 4, "prix_unitaire": 30}]})
+    mod._assistant_appliquer_pending(ss["assistant_pending"][0])
+    desigs = list(ss["ed_etat"]["df"]["designation"])
+    assert "Existant" in desigs and "Nouvelle" in desigs

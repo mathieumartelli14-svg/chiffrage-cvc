@@ -4284,7 +4284,11 @@ SYSTEME_ASSISTANT = (
     "incertain plutôt que d'inventer des quantités ou des prix. Pour supprimer ou modifier "
     "une ligne existante, appelle d'abord recapituler_devis pour obtenir son id, puis "
     "supprimer_ligne / modifier_ligne : ces actions sont de simples PROPOSITIONS que "
-    "l'utilisateur doit valider par un bouton — dis-lui clairement qu'il doit valider."
+    "l'utilisateur doit valider par un bouton — dis-lui clairement qu'il doit valider. "
+    "Pour établir un devis COMPLET à partir d'un document/CCTP : extrais TOUTES les lignes "
+    "du lot d'un seul coup et appelle proposer_lignes UNE seule fois avec la liste complète "
+    "(ne les ajoute pas une par une). Mets un prix unitaire seulement si tu le trouves via "
+    "rechercher_bibliotheque ; sinon laisse 0 et dis à l'utilisateur de compléter les prix."
 )
 
 # Prix API (USD par million de tokens, entrée/sortie) ; on compte ~1 $ ≈ 1 € (marge de sécu).
@@ -4366,6 +4370,20 @@ OUTILS_ASSISTANT = [
                                      "quantite": {"type": "number"},
                                      "prix_unitaire": {"type": "number"}},
                       "required": ["id"]}},
+    {"name": "proposer_lignes",
+     "description": "PROPOSE un LOT de lignes d'un coup (ex. tout un lot CVC extrait d'un "
+                    "CCTP/document). À utiliser pour établir un devis complet depuis un "
+                    "document : extrais TOUTES les lignes et appelle cet outil UNE seule fois. "
+                    "Non appliqué : l'utilisateur valide tout le lot.",
+     "input_schema": {"type": "object",
+                      "properties": {"lignes": {"type": "array", "items": {
+                          "type": "object",
+                          "properties": {"designation": {"type": "string"},
+                                         "unite": {"type": "string"},
+                                         "quantite": {"type": "number"},
+                                         "prix_unitaire": {"type": "number"}},
+                          "required": ["designation"]}}},
+                      "required": ["lignes"]}},
 ]
 
 
@@ -4381,13 +4399,40 @@ def _assistant_desc_ligne(lid, en_edition, etat):
     return None
 
 
+def _assistant_ligne_neuve(l):
+    return {"_id": pysecrets.token_hex(4), "groupe": "",
+            "designation": _texte(l.get("designation")), "unite": _texte(l.get("unite")) or "u",
+            "quantite": _num(l.get("quantite"), 1), "prix_unitaire": _num(l.get("prix_unitaire"), 0.0),
+            "option": False, "mo_active": True}
+
+
 def _assistant_appliquer_pending(item) -> bool:
-    """Applique une proposition validée (suppression / modification). Conscient du contexte."""
+    """Applique une proposition validée : suppression / modification / ajout d'un lot.
+    Conscient du contexte (nouveau devis vs édition)."""
+    edition = item.get("contexte") == "edition"
+    etat = st.session_state.get("ed_etat") if edition else None
+    if edition and etat is None:
+        return False  # le devis n'est plus en édition
+
+    if item["type"] == "ajout_lot":
+        lignes = item.get("lignes", [])
+        if edition:
+            df = etat["df"]
+            base_ordre = (_num(df["ordre"].max()) + 1) if len(df) else 1
+            nouv = []
+            for k, l in enumerate(lignes):
+                d = _assistant_ligne_neuve(l)
+                d["ordre"] = base_ordre + k
+                nouv.append(d)
+            _figer_edition(etat, pd.concat([df, pd.DataFrame(nouv)], ignore_index=True))
+        else:
+            base = st.session_state.get("devis_lignes", [])
+            base.extend(_assistant_ligne_neuve(l) for l in lignes)
+            st.session_state.devis_lignes = base
+        return True
+
     lid = item["id"]
-    if item.get("contexte") == "edition":
-        etat = st.session_state.get("ed_etat")
-        if etat is None:
-            return False  # le devis n'est plus en édition
+    if edition:
         df = etat["df"]
         if item["type"] == "suppression":
             _figer_edition(etat, df[df["_id"] != lid])
@@ -4499,6 +4544,22 @@ def _assistant_executer(nom, args):
             applique["remise_valeur"] = _num(args.get("remise_valeur"))
         return {"ok": True, "applique": applique}
 
+    if nom == "proposer_lignes":
+        brut = args.get("lignes") or []
+        lignes = [{"designation": _texte(l.get("designation")),
+                   "unite": _texte(l.get("unite")) or "u",
+                   "quantite": _num(l.get("quantite"), 1),
+                   "prix_unitaire": _num(l.get("prix_unitaire"), 0.0)}
+                  for l in brut[:100] if _texte(l.get("designation"))]
+        if not lignes:
+            return {"erreur": "aucune ligne exploitable fournie."}
+        st.session_state.setdefault("assistant_pending", []).append(
+            {"type": "ajout_lot", "lignes": lignes,
+             "contexte": "edition" if en_edition else "nouveau"})
+        return {"en_attente": True, "nb": len(lignes),
+                "message": f"{len(lignes)} ligne(s) proposée(s). En attente de validation "
+                           "de l'utilisateur (bouton « Valider le lot »)."}
+
     if nom in ("supprimer_ligne", "modifier_ligne"):
         lid = args.get("id")
         desc = _assistant_desc_ligne(lid, en_edition, etat)
@@ -4573,7 +4634,7 @@ def _assistant_boucle(messages, cle, modele):
     textes = []
     for _ in range(8):
         rep = client.messages.create(
-            model=modele, max_tokens=1024, system=SYSTEME_ASSISTANT,
+            model=modele, max_tokens=4096, system=SYSTEME_ASSISTANT,
             tools=OUTILS_ASSISTANT, messages=messages)
         try:
             _assistant_ajouter_cout(_assistant_cout_appel(modele, rep.usage))
@@ -4626,6 +4687,17 @@ def _panneau_assistant(input_key="assistant_input"):
 
     # Propositions de l'assistant en attente de validation (suppression / modification).
     for i, item in enumerate(list(st.session_state.get("assistant_pending", []))):
+        if item["type"] == "ajout_lot":
+            st.warning(f"✋ À valider : **ajouter {len(item['lignes'])} ligne(s)** "
+                       "(proposées depuis le document)")
+            st.dataframe(pd.DataFrame(item["lignes"]), width="stretch", hide_index=True)
+            cc1, cc2 = st.columns(2)
+            if cc1.button("Valider le lot", key=f"assistant_val_{input_key}_{i}", type="primary"):
+                _assistant_appliquer_pending(item)
+                st.session_state.assistant_pending.remove(item)
+            if cc2.button("Annuler", key=f"assistant_ann_{input_key}_{i}"):
+                st.session_state.assistant_pending.remove(item)
+            continue
         if item["type"] == "suppression":
             libelle = f"Supprimer « {item['desc']} »"
         else:
