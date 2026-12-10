@@ -4533,7 +4533,7 @@ def _panneau_assistant(input_key="assistant_input"):
     cout = _assistant_cout_mois()
     budget = ASSISTANT_BUDGET_MOIS_EUR
     frac = min(cout / budget, 1.0) if budget else 0.0
-    st.progress(frac, text=f"Utilisation ce mois : {cout:.2f} € / {budget:.0f} €")
+    st.progress(frac, text=f"Utilisation ce mois : {round(frac * 100)} %")
 
     st.session_state.setdefault("assistant_chat", [])
 
