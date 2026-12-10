@@ -87,6 +87,25 @@ def test_panneau_gerer_compte_rend_sans_erreur(mod):
     assert "adm_gerer" in cles, f"selectbox 'adm_gerer' absent ; présents : {cles}"
 
 
+def test_panneau_enregistre_infos_contact(mod):
+    """Saisir email + téléphone puis cliquer « Enregistrer » persiste les réglages."""
+    from streamlit.testing.v1 import AppTest
+    script = str(pathlib.Path(__file__).resolve().parent / "_ecran_comptes.py")
+    at = AppTest.from_file(script, default_timeout=60)
+    at.run()
+    at.selectbox(key="adm_gerer").set_value("cli_demo")
+    at.run()
+    at.text_input(key="adm_email_cli_demo").set_value("contact@acme.fr")
+    at.text_input(key="adm_tel_cli_demo").set_value("0491000000")
+    at.text_input(key="adm_soc_cli_demo").set_value("ACME CVC")
+    at.button(key="adm_save_cli_demo").click()
+    at.run()
+    assert not at.exception, f"Crash à l'enregistrement : {list(at.exception)}"
+    assert mod._reglage_lire("cli_demo", "compte_email")[0] == "contact@acme.fr"
+    assert mod._reglage_lire("cli_demo", "compte_tel")[0] == "0491000000"
+    assert mod._reglage_lire("cli_demo", "compte_societe")[0] == "ACME CVC"
+
+
 def test_assistant_visible_respecte_override(mod, monkeypatch):
     _prep(mod)
     ss = _SS()

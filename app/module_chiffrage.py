@@ -2954,6 +2954,29 @@ def panneau_comptes(zone=None):
                     plan = st.selectbox("Plan / abonnement", plans, index=idx_p,
                                         key=f"adm_plan_{cible_g}")
 
+                st.markdown("_Infos & contact du client_")
+
+                def _lire_info(cle):
+                    r = _reglage_lire(cible_g, cle)
+                    return r[0] if (r and r[0]) else ""
+
+                col_c, col_d = st.columns(2)
+                with col_c:
+                    soc = st.text_input("Raison sociale", value=_lire_info("compte_societe"),
+                                        key=f"adm_soc_{cible_g}")
+                    email_c = st.text_input("Email", value=_lire_info("compte_email"),
+                                            key=f"adm_email_{cible_g}",
+                                            placeholder="client@exemple.fr")
+                with col_d:
+                    contact = st.text_input("Personne à contacter",
+                                            value=_lire_info("compte_contact"),
+                                            key=f"adm_contact_{cible_g}")
+                    tel_c = st.text_input("Téléphone", value=_lire_info("compte_tel"),
+                                          key=f"adm_tel_{cible_g}")
+                notes_c = st.text_area("Notes internes (non visibles par le client)",
+                                       value=_lire_info("compte_notes"),
+                                       key=f"adm_notes_{cible_g}", height=80)
+
                 st.markdown("_Assistant IA de ce compte_")
                 assist_perso = _assistant_actif_client(cible_g)
                 opts = ["Réglage global", "Activé", "Désactivé"]
@@ -2995,6 +3018,11 @@ def panneau_comptes(zone=None):
                     _reglage_ecrire(cible_g, "assistant_budget", valeur=str(budget))
                     _reglage_ecrire(cible_g, "expiration",
                                     valeur=(exp_date.isoformat() if (avec_exp and exp_date) else ""))
+                    _reglage_ecrire(cible_g, "compte_societe", valeur=soc.strip())
+                    _reglage_ecrire(cible_g, "compte_contact", valeur=contact.strip())
+                    _reglage_ecrire(cible_g, "compte_email", valeur=email_c.strip())
+                    _reglage_ecrire(cible_g, "compte_tel", valeur=tel_c.strip())
+                    _reglage_ecrire(cible_g, "compte_notes", valeur=notes_c.strip())
                     st.success(f"Réglages du compte « {cible_g} » enregistrés.")
 
                 st.markdown("_Zone sensible_")
