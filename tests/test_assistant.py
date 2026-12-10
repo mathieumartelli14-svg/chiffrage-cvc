@@ -280,3 +280,10 @@ def test_valider_lot_en_edition(mod, monkeypatch):
     mod._assistant_appliquer_pending(ss["assistant_pending"][0])
     desigs = list(ss["ed_etat"]["df"]["designation"])
     assert "Existant" in desigs and "Nouvelle" in desigs
+
+
+def test_tester_cle_sans_cle(mod, monkeypatch):
+    monkeypatch.setattr(mod, "_assistant_cle_api", lambda: None)
+    ok, msg = mod._assistant_tester_cle()
+    assert ok is False
+    assert "Aucune clé" in msg

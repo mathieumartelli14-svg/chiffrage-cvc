@@ -4974,6 +4974,22 @@ def _assistant_cle_api():
         return os.environ.get("ANTHROPIC_API_KEY")
 
 
+def _assistant_tester_cle():
+    """Vérifie que la clé API est présente ET acceptée par l'API (petit appel à
+    1 token). Renvoie (ok, message). Ne révèle jamais la clé."""
+    cle = _assistant_cle_api()
+    if not cle:
+        return False, "Aucune clé ANTHROPIC_API_KEY dans les secrets."
+    try:
+        import anthropic
+        anthropic.Anthropic(api_key=cle).messages.create(
+            model=MODELE_ASSISTANT, max_tokens=1,
+            messages=[{"role": "user", "content": "ok"}])
+        return True, "Clé valide — l'assistant peut répondre."
+    except Exception as e:
+        return False, f"Clé refusée ou erreur API : {e}"
+
+
 def _assistant_texte(contenu):
     """Extrait le texte d'un message (str ou liste de blocs SDK/dict)."""
     if isinstance(contenu, str):
@@ -5728,6 +5744,15 @@ def main():
     # ---- RÉGLAGES (menu unique, adaptatif au rôle) ----
     def _reglages_assistant_admin():
         st.caption("Réglages de l'assistant IA (admin).")
+        if _assistant_cle_api():
+            st.success("Clé API détectée dans les secrets.")
+        else:
+            st.warning("Aucune clé API (ANTHROPIC_API_KEY) dans les secrets : l'assistant "
+                       "reste inactif. Ajoute-la dans Streamlit → Settings → Secrets.")
+        if st.button("🔌 Tester la connexion à l'API", key="admin_test_cle"):
+            ok, msg = _assistant_tester_cle()
+            (st.success if ok else st.error)(msg)
+        st.divider()
         actuel = _assistant_budget()
         nv = st.number_input("Budget mensuel de l'assistant (€)", min_value=0.0, step=1.0,
                              value=float(actuel), key="admin_budget_assistant")
