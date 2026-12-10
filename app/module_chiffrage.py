@@ -4677,6 +4677,68 @@ def page_assistant():
     _panneau_assistant(input_key="assistant_input")
 
 
+def page_analyse():
+    """Tableau de bord admin : utilisation de l'app par compte (tous les owners)."""
+    st.markdown("#### 📊 Analyse — utilisation (tous les comptes)")
+    eng = get_engine()
+
+    def grouper(requete):
+        try:
+            with eng.begin() as con:
+                return {r[0]: r[1] for r in con.execute(text(requete)) if r[0] is not None}
+        except Exception:
+            return {}
+
+    devis = grouper("SELECT owner, COUNT(*) FROM devis GROUP BY owner")
+    fact = grouper("SELECT owner, COUNT(*) FROM factures GROUP BY owner")
+    clients = grouper("SELECT owner, COUNT(*) FROM clients GROUP BY owner")
+    ouvrages = grouper("SELECT owner, COUNT(*) FROM ouvrages GROUP BY owner")
+    last_d = grouper("SELECT owner, MAX(date_devis) FROM devis GROUP BY owner")
+    last_f = grouper("SELECT owner, MAX(date_facture) FROM factures GROUP BY owner")
+    cout = {}
+    try:
+        with eng.begin() as con:
+            for r in con.execute(text("SELECT owner, valeur FROM reglages WHERE cle=:c"),
+                                 {"c": f"assistant_cout_{_assistant_mois()}"}):
+                if r[0] and r[1]:
+                    cout[r[0]] = float(r[1])
+    except Exception:
+        pass
+
+    owners = set(devis) | set(fact) | set(clients) | set(ouvrages) | set(cout) | set(last_d) | set(last_f)
+    try:
+        with eng.begin() as con:
+            for r in con.execute(text("SELECT identifiant FROM utilisateurs")):
+                owners.add(r[0])
+    except Exception:
+        pass
+    try:
+        owners.add(st.secrets["APP_USER"])
+    except Exception:
+        pass
+
+    def derniere(o):
+        ds = [x for x in (last_d.get(o), last_f.get(o)) if x]
+        return max(ds) if ds else "—"
+
+    lignes = [{"Compte": o, "Devis": int(devis.get(o, 0)), "Factures": int(fact.get(o, 0)),
+               "Clients": int(clients.get(o, 0)), "Biblio": int(ouvrages.get(o, 0)),
+               "Dernière activité": derniere(o), "Assistant € (mois)": round(cout.get(o, 0.0), 2)}
+              for o in sorted(owners)]
+    tableau = pd.DataFrame(lignes)
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Comptes", len(owners))
+    c2.metric("Devis (total)", int(tableau["Devis"].sum()) if len(tableau) else 0)
+    c3.metric("Factures (total)", int(tableau["Factures"].sum()) if len(tableau) else 0)
+    c4.metric("Assistant ce mois", f"{tableau['Assistant € (mois)'].sum():.2f} €" if len(tableau) else "0 €")
+
+    if len(tableau):
+        st.dataframe(tableau, width="stretch", hide_index=True)
+    else:
+        st.info("Aucune donnée pour l'instant.")
+
+
 # ----------------------------------------------------------------------------
 # INTERFACE
 # ----------------------------------------------------------------------------
@@ -5221,13 +5283,17 @@ def main():
     p_comptes = st.Page(page_comptes, icon="🔑", url_path="comptes",
                         title="Comptes utilisateurs" if est_admin else "Mon mot de passe")
     p_assistant = st.Page(page_assistant, title="Assistant (bêta)", icon="🤖", url_path="assistant")
+    p_analyse = st.Page(page_analyse, title="Analyse", icon="📊", url_path="analyse")
     # L'assistant IA est réservé à l'admin (toi) : il consomme la clé API de l'app.
     devis_factures = ([p_devis_hub, p_assistant, p_factures] if est_admin
                       else [p_devis_hub, p_factures])
-    page = st.navigation({"": [p_accueil],
-                          "Devis & factures": devis_factures,
-                          "Carnet": [p_clients, p_prix],
-                          "Réglages": [p_entreprise, p_comptes]})
+    menu = {"": [p_accueil],
+            "Devis & factures": devis_factures,
+            "Carnet": [p_clients, p_prix],
+            "Réglages": [p_entreprise, p_comptes]}
+    if est_admin:
+        menu["Admin"] = [p_analyse]
+    page = st.navigation(menu)
     support = _texte(st.session_state.get("support_owner")) if est_admin else ""
     with st.sidebar:
         st.caption(f"Connecté : {st.session_state.get('user', '')}")

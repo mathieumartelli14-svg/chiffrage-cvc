@@ -9,7 +9,7 @@ import pytest
 
 from conftest import attendre_rerun, sans_erreur
 
-ECRANS = ["Accueil", "Devis", "Assistant", "Mes factures", "Mes clients", "Mes prix", "Mon entreprise"]
+ECRANS = ["Accueil", "Devis", "Assistant", "Analyse", "Mes factures", "Mes clients", "Mes prix", "Mon entreprise"]
 
 
 @pytest.mark.e2e
