@@ -9,3 +9,5 @@ openpyxl
 python-docx
 streamlit-quill
 anthropic
+factur-x
+lxml

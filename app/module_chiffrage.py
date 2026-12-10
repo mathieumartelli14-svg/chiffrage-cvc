@@ -28,6 +28,11 @@ try:
     _QUILL_OK = True
 except Exception:   # module optionnel : repli sur l'éditeur par clic si indisponible
     _QUILL_OK = False
+try:
+    from facturx import generate_from_binary as _facturx_generate
+    _FACTURX_OK = True
+except Exception:   # module optionnel : l'export Factur-X est masqué s'il est absent
+    _FACTURX_OK = False
 from fpdf import FPDF
 from sqlalchemy import create_engine, inspect, text
 
@@ -2677,6 +2682,137 @@ def generer_pdf_facture(entreprise, rec, delai_paiement=30):
     return generer_pdf_devis(entreprise or charger_entreprise(), infos, t["lignes"], t,
                              mise_en_forme=surcharge_mise_en_forme(rec.get("mise_en_forme")),
                              document="facture")
+
+
+# -----------------------------------------------------------------------------
+# FACTURE ÉLECTRONIQUE — Factur-X (PDF/A-3 + XML CII intégré), profil BASIC
+# -----------------------------------------------------------------------------
+# Unités métier -> codes UN/ECE Rec 20 (unitCode exigé par le XML CII).
+_UNITES_CII = {"u": "C62", "ens": "C62", "forfait": "C62", "": "C62", "pce": "C62",
+               "m": "MTR", "ml": "MTR", "m²": "MTK", "m2": "MTK", "m³": "MTQ",
+               "m3": "MTQ", "h": "HUR", "kg": "KGM", "l": "LTR", "j": "DAY"}
+
+
+def _facturx_pret(entreprise) -> bool:
+    """Factur-X exige au minimum l'identité légale du vendeur (SIRET ou TVA intra)."""
+    e = entreprise or {}
+    return bool(_FACTURX_OK and (_texte(e.get("siret")) or _texte(e.get("tva_intra"))))
+
+
+def generer_xml_cii_facture(entreprise, rec) -> bytes:
+    """Construit le XML CII (profil Factur-X BASIC) d'une facture : lignes, TVA,
+    remise éventuelle, vendeur/acheteur, totaux. Validé contre le XSD par la lib
+    facturx au moment de l'intégration dans le PDF."""
+    from xml.sax.saxutils import escape as _esc
+
+    e = entreprise or {}
+    t = montants_facture(rec)
+    lignes = t.get("lignes", [])
+    tva_pct = _num(rec.get("tva_pct"), 20.0)
+    cat = "E" if tva_pct == 0 else "S"      # E = exonéré (franchise), S = taux normal
+    rate = f"{tva_pct:.2f}"
+
+    def _m(x):
+        return f"{float(x or 0):.2f}"
+
+    def _partie(nom, adresse, siret, tva):
+        legal = (f'<ram:SpecifiedLegalOrganization><ram:ID schemeID="0002">{_esc(siret)}</ram:ID>'
+                 f'</ram:SpecifiedLegalOrganization>') if _texte(siret) else ""
+        vat = (f'<ram:SpecifiedTaxRegistration><ram:ID schemeID="VA">{_esc(tva)}</ram:ID>'
+               f'</ram:SpecifiedTaxRegistration>') if _texte(tva) else ""
+        ligne_adr = _esc((_texte(adresse) or "-").replace("\n", " ").replace("\r", " ")[:200])
+        return (f'<ram:Name>{_esc(_texte(nom) or "-")}</ram:Name>{legal}'
+                f'<ram:PostalTradeAddress><ram:LineOne>{ligne_adr}</ram:LineOne>'
+                f'<ram:CountryID>FR</ram:CountryID></ram:PostalTradeAddress>{vat}')
+
+    corps_lignes, total_lignes = [], 0.0
+    for i, l in enumerate(lignes, 1):
+        q = _num(l.get("quantite")); pu = _num(l.get("prix_unitaire"))
+        total_lignes += q * pu
+        uc = _UNITES_CII.get((_texte(l.get("unite")) or "").strip().lower(), "C62")
+        nom = _texte(l.get("designation")) or f"Ligne {i}"
+        # On retire le balisage de mise en forme (**gras**/--souligné--) pour le XML.
+        nom = "".join(seg for seg, *_ in _runs_mise_en_forme(nom)) or f"Ligne {i}"
+        corps_lignes.append(
+            f'<ram:IncludedSupplyChainTradeLineItem>'
+            f'<ram:AssociatedDocumentLineDocument><ram:LineID>{i}</ram:LineID></ram:AssociatedDocumentLineDocument>'
+            f'<ram:SpecifiedTradeProduct><ram:Name>{_esc(nom)}</ram:Name></ram:SpecifiedTradeProduct>'
+            f'<ram:SpecifiedLineTradeAgreement><ram:NetPriceProductTradePrice>'
+            f'<ram:ChargeAmount>{_m(pu)}</ram:ChargeAmount></ram:NetPriceProductTradePrice></ram:SpecifiedLineTradeAgreement>'
+            f'<ram:SpecifiedLineTradeDelivery><ram:BilledQuantity unitCode="{uc}">{q:.2f}</ram:BilledQuantity>'
+            f'</ram:SpecifiedLineTradeDelivery>'
+            f'<ram:SpecifiedLineTradeSettlement>'
+            f'<ram:ApplicableTradeTax><ram:TypeCode>VAT</ram:TypeCode><ram:CategoryCode>{cat}</ram:CategoryCode>'
+            f'<ram:RateApplicablePercent>{rate}</ram:RateApplicablePercent></ram:ApplicableTradeTax>'
+            f'<ram:SpecifiedTradeSettlementLineMonetarySummation><ram:LineTotalAmount>{_m(q * pu)}</ram:LineTotalAmount>'
+            f'</ram:SpecifiedTradeSettlementLineMonetarySummation></ram:SpecifiedLineTradeSettlement>'
+            f'</ram:IncludedSupplyChainTradeLineItem>')
+
+    total_ht = _num(t.get("total_ht"))
+    remise = round(total_lignes - total_ht, 2)
+    bloc_remise = ""
+    if remise > 0.009:
+        bloc_remise = (
+            f'<ram:SpecifiedTradeAllowanceCharge><ram:ChargeIndicator><udt:Indicator>false</udt:Indicator>'
+            f'</ram:ChargeIndicator><ram:ActualAmount>{_m(remise)}</ram:ActualAmount>'
+            f'<ram:CategoryTradeTax><ram:TypeCode>VAT</ram:TypeCode><ram:CategoryCode>{cat}</ram:CategoryCode>'
+            f'<ram:RateApplicablePercent>{rate}</ram:RateApplicablePercent></ram:CategoryTradeTax>'
+            f'</ram:SpecifiedTradeAllowanceCharge>')
+
+    try:
+        d0 = date.fromisoformat(_texte(rec.get("date_facture")))
+    except ValueError:
+        d0 = date.today()
+    issue = d0.strftime("%Y%m%d")
+    echeance = (d0 + timedelta(days=30)).strftime("%Y%m%d")
+
+    xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100" '
+        'xmlns:ram="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100" '
+        'xmlns:udt="urn:un:unece:uncefact:data:standard:UnqualifiedDataType:100">'
+        '<rsm:ExchangedDocumentContext><ram:GuidelineSpecifiedDocumentContextParameter>'
+        '<ram:ID>urn:cen.eu:en16931:2017#compliant#urn:factur-x.eu:1p0:basic</ram:ID>'
+        '</ram:GuidelineSpecifiedDocumentContextParameter></rsm:ExchangedDocumentContext>'
+        f'<rsm:ExchangedDocument><ram:ID>{_esc(_texte(rec.get("numero")))}</ram:ID><ram:TypeCode>380</ram:TypeCode>'
+        f'<ram:IssueDateTime><udt:DateTimeString format="102">{issue}</udt:DateTimeString></ram:IssueDateTime>'
+        '</rsm:ExchangedDocument>'
+        '<rsm:SupplyChainTradeTransaction>'
+        f'{"".join(corps_lignes)}'
+        '<ram:ApplicableHeaderTradeAgreement>'
+        f'<ram:SellerTradeParty>{_partie(e.get("raison_sociale") or e.get("nom"), e.get("adresse"), e.get("siret"), e.get("tva_intra"))}</ram:SellerTradeParty>'
+        f'<ram:BuyerTradeParty>{_partie(rec.get("client_nom"), rec.get("client_adresse"), None, None)}</ram:BuyerTradeParty>'
+        '</ram:ApplicableHeaderTradeAgreement>'
+        '<ram:ApplicableHeaderTradeDelivery/>'
+        '<ram:ApplicableHeaderTradeSettlement>'
+        '<ram:InvoiceCurrencyCode>EUR</ram:InvoiceCurrencyCode>'
+        f'<ram:ApplicableTradeTax><ram:CalculatedAmount>{_m(t.get("montant_tva"))}</ram:CalculatedAmount>'
+        f'<ram:TypeCode>VAT</ram:TypeCode><ram:BasisAmount>{_m(total_ht)}</ram:BasisAmount>'
+        f'<ram:CategoryCode>{cat}</ram:CategoryCode><ram:RateApplicablePercent>{rate}</ram:RateApplicablePercent>'
+        '</ram:ApplicableTradeTax>'
+        f'{bloc_remise}'
+        '<ram:SpecifiedTradePaymentTerms><ram:DueDateDateTime>'
+        f'<udt:DateTimeString format="102">{echeance}</udt:DateTimeString></ram:DueDateDateTime></ram:SpecifiedTradePaymentTerms>'
+        '<ram:SpecifiedTradeSettlementHeaderMonetarySummation>'
+        f'<ram:LineTotalAmount>{_m(total_lignes)}</ram:LineTotalAmount>'
+        f'<ram:AllowanceTotalAmount>{_m(remise if remise > 0.009 else 0)}</ram:AllowanceTotalAmount>'
+        f'<ram:TaxBasisTotalAmount>{_m(total_ht)}</ram:TaxBasisTotalAmount>'
+        f'<ram:TaxTotalAmount currencyID="EUR">{_m(t.get("montant_tva"))}</ram:TaxTotalAmount>'
+        f'<ram:GrandTotalAmount>{_m(t.get("total_ttc"))}</ram:GrandTotalAmount>'
+        f'<ram:DuePayableAmount>{_m(t.get("total_ttc"))}</ram:DuePayableAmount>'
+        '</ram:SpecifiedTradeSettlementHeaderMonetarySummation>'
+        '</ram:ApplicableHeaderTradeSettlement></rsm:SupplyChainTradeTransaction></rsm:CrossIndustryInvoice>')
+    return xml.encode("utf-8")
+
+
+def generer_facturx_facture(entreprise, rec) -> bytes:
+    """Facture au format Factur-X : PDF lisible (generer_pdf_facture) + XML CII
+    intégré en PDF/A-3. La lib valide le XML contre le XSD ; en cas d'échec on
+    laisse l'exception remonter (l'appelant affiche un message)."""
+    entreprise = entreprise or charger_entreprise()
+    pdf_bytes = bytes(generer_pdf_facture(entreprise, rec))
+    xml_bytes = generer_xml_cii_facture(entreprise, rec)
+    return _facturx_generate(pdf_bytes, xml_bytes, flavor="factur-x", level="basic")
 
 
 # -----------------------------------------------------------------------------
@@ -5434,8 +5570,25 @@ def main():
         sel = st.selectbox("Facture", fac["numero"].tolist()[::-1],
                            format_func=lambda n: libelles.get(n, n), key="fac_sel")
         rec = fac[fac["numero"] == sel].iloc[0]
-        st.download_button("📄 Télécharger cette facture (PDF)", generer_pdf_facture(ent, rec),
-                           f"{sel}.pdf", "application/pdf", key="fac_dl")
+        cpdf, cfx = st.columns(2)
+        cpdf.download_button("📄 Facture PDF", generer_pdf_facture(ent, rec),
+                             f"{sel}.pdf", "application/pdf", key="fac_dl", width="stretch")
+        if _facturx_pret(ent):
+            try:
+                fx = generer_facturx_facture(ent, rec)
+                cfx.download_button("🧾 Facture électronique (Factur-X)", fx,
+                                    f"{sel}-facturx.pdf", "application/pdf",
+                                    key="fac_dl_fx", width="stretch")
+            except Exception as err:
+                cfx.button("🧾 Factur-X indisponible", disabled=True, width="stretch")
+                st.caption(f"Factur-X : génération impossible pour cette facture ({err}).")
+        elif _FACTURX_OK:
+            cfx.button("🧾 Factur-X (identité requise)", disabled=True, width="stretch")
+            st.caption("Pour la facture électronique, renseigne le SIRET ou le n° de TVA "
+                       "intracommunautaire dans Réglages → Mon entreprise.")
+        st.caption("Factur-X = PDF lisible + données XML intégrées (profil BASIC, norme EN 16931). "
+                   "Obligatoire à l'émission pour les TPE au 1er septembre 2027 ; l'envoi passera "
+                   "par une plateforme agréée (PDP).")
         with st.expander("✏️ Modifier cette facture (date, remarques, paiement)"):
             st.caption("Les lignes et montants d'une facture émise ne se modifient pas : "
                        "pour corriger un chiffrage, repars du devis.")
