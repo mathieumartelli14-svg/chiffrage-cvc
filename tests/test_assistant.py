@@ -182,3 +182,65 @@ def test_cout_appel_haiku(mod):
 def test_cout_appel_sonnet(mod):
     c = mod._assistant_cout_appel("claude-sonnet-5-5", _Usage(500_000, 100_000))
     assert round(c, 4) == 2.0   # 0.5M*2 + 0.1M*10
+
+
+# ---- Suppression / modification de ligne : proposition + validation ----
+
+def test_recap_inclut_les_id(mod, monkeypatch):
+    ss = _SS()
+    monkeypatch.setattr(mod.st, "session_state", ss)
+    mod._assistant_executer("ajouter_ligne", {"designation": "X", "quantite": 1, "prix_unitaire": 10})
+    r = mod._assistant_executer("recapituler_devis", {})
+    assert r["lignes"][0]["id"]
+
+
+def test_supprimer_ligne_propose_sans_appliquer(mod, monkeypatch):
+    ss = _SS()
+    monkeypatch.setattr(mod.st, "session_state", ss)
+    mod._assistant_executer("ajouter_ligne", {"designation": "X", "quantite": 1, "prix_unitaire": 10})
+    lid = ss["devis_lignes"][0]["_id"]
+    r = mod._assistant_executer("supprimer_ligne", {"id": lid})
+    assert r.get("en_attente") is True
+    assert len(ss["devis_lignes"]) == 1          # PAS encore supprimé
+    assert len(ss["assistant_pending"]) == 1
+
+
+def test_valider_suppression_applique(mod, monkeypatch):
+    ss = _SS()
+    monkeypatch.setattr(mod.st, "session_state", ss)
+    mod._assistant_executer("ajouter_ligne", {"designation": "X", "quantite": 1, "prix_unitaire": 10})
+    lid = ss["devis_lignes"][0]["_id"]
+    mod._assistant_executer("supprimer_ligne", {"id": lid})
+    assert mod._assistant_appliquer_pending(ss["assistant_pending"][0]) is True
+    assert ss["devis_lignes"] == []
+
+
+def test_modifier_ligne_propose_puis_applique(mod, monkeypatch):
+    ss = _SS()
+    monkeypatch.setattr(mod.st, "session_state", ss)
+    mod._assistant_executer("ajouter_ligne", {"designation": "X", "quantite": 1, "prix_unitaire": 10})
+    lid = ss["devis_lignes"][0]["_id"]
+    r = mod._assistant_executer("modifier_ligne", {"id": lid, "quantite": 5})
+    assert r.get("en_attente") is True
+    assert ss["devis_lignes"][0]["quantite"] == 1   # pas encore appliqué
+    mod._assistant_appliquer_pending(ss["assistant_pending"][0])
+    assert ss["devis_lignes"][0]["quantite"] == 5
+
+
+def test_supprimer_ligne_id_inconnu(mod, monkeypatch):
+    ss = _SS()
+    monkeypatch.setattr(mod.st, "session_state", ss)
+    assert "erreur" in mod._assistant_executer("supprimer_ligne", {"id": "zzz"})
+
+
+def test_suppression_en_edition_applique_sur_le_df(mod, monkeypatch):
+    ss = _SS()
+    ss["ed_etat"] = _etat_edition(mod, [
+        {"_id": "idA", "designation": "A", "unite": "u", "quantite": 1, "prix_unitaire": 10},
+        {"_id": "idB", "designation": "B", "unite": "u", "quantite": 1, "prix_unitaire": 10}])
+    monkeypatch.setattr(mod.st, "session_state", ss)
+    mod._assistant_executer("supprimer_ligne", {"id": "idA"})
+    assert len(ss["assistant_pending"]) == 1
+    mod._assistant_appliquer_pending(ss["assistant_pending"][0])
+    ids = list(ss["ed_etat"]["df"]["_id"])
+    assert "idA" not in ids and "idB" in ids

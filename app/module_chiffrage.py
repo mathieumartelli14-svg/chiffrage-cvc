@@ -4281,7 +4281,10 @@ SYSTEME_ASSISTANT = (
     "explicitement. Quand tu ajoutes une ligne, confirme-la en une phrase. Si un document ou "
     "un plan est fourni, lis-le et propose les lignes de devis correspondantes (désignation, "
     "unité, quantité, et prix si tu le connais via la bibliothèque) ; signale ce qui reste "
-    "incertain plutôt que d'inventer des quantités ou des prix."
+    "incertain plutôt que d'inventer des quantités ou des prix. Pour supprimer ou modifier "
+    "une ligne existante, appelle d'abord recapituler_devis pour obtenir son id, puis "
+    "supprimer_ligne / modifier_ligne : ces actions sont de simples PROPOSITIONS que "
+    "l'utilisateur doit valider par un bouton — dis-lui clairement qu'il doit valider."
 )
 
 # Prix API (USD par million de tokens, entrée/sortie) ; on compte ~1 $ ≈ 1 € (marge de sécu).
@@ -4349,7 +4352,59 @@ OUTILS_ASSISTANT = [
                                      "marge": {"type": "number"},
                                      "remise_type": {"type": "string", "enum": ["%", "€"]},
                                      "remise_valeur": {"type": "number"}}}},
+    {"name": "supprimer_ligne",
+     "description": "PROPOSE la suppression d'une ligne (id obtenu via recapituler_devis). "
+                    "N'est PAS appliqué tout de suite : l'utilisateur doit valider.",
+     "input_schema": {"type": "object",
+                      "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+    {"name": "modifier_ligne",
+     "description": "PROPOSE de modifier la quantité et/ou le prix unitaire d'une ligne "
+                    "(id via recapituler_devis). N'est PAS appliqué tout de suite : "
+                    "l'utilisateur doit valider.",
+     "input_schema": {"type": "object",
+                      "properties": {"id": {"type": "string"},
+                                     "quantite": {"type": "number"},
+                                     "prix_unitaire": {"type": "number"}},
+                      "required": ["id"]}},
 ]
+
+
+def _assistant_desc_ligne(lid, en_edition, etat):
+    """Désignation de la ligne d'id `lid`, ou None si introuvable."""
+    if en_edition and etat is not None:
+        df = etat["df"]
+        m = df[df["_id"] == lid]
+        return _texte(m.iloc[0]["designation"]) if len(m) else None
+    for l in st.session_state.get("devis_lignes", []):
+        if l.get("_id") == lid:
+            return _texte(l.get("designation"))
+    return None
+
+
+def _assistant_appliquer_pending(item) -> bool:
+    """Applique une proposition validée (suppression / modification). Conscient du contexte."""
+    lid = item["id"]
+    if item.get("contexte") == "edition":
+        etat = st.session_state.get("ed_etat")
+        if etat is None:
+            return False  # le devis n'est plus en édition
+        df = etat["df"]
+        if item["type"] == "suppression":
+            _figer_edition(etat, df[df["_id"] != lid])
+        else:
+            for col, val in item.get("champs", {}).items():
+                df.loc[df["_id"] == lid, col] = val
+            _figer_edition(etat, df)
+        return True
+    lignes = st.session_state.get("devis_lignes", [])
+    if item["type"] == "suppression":
+        st.session_state.devis_lignes = [l for l in lignes if l.get("_id") != lid]
+    else:
+        for l in lignes:
+            if l.get("_id") == lid:
+                l.update(item.get("champs", {}))
+        st.session_state.devis_lignes = lignes
+    return True
 
 
 def _assistant_executer(nom, args):
@@ -4395,18 +4450,24 @@ def _assistant_executer(nom, args):
 
     if nom == "recapituler_devis":
         if en_edition:
-            lignes, _err = lignes_depuis_editeur(etat["df"])
+            df = etat["df"]
+            vue = [{"id": _texte(df.iloc[i]["_id"]), "designation": _texte(df.iloc[i]["designation"]),
+                    "quantite": _num(df.iloc[i]["quantite"]),
+                    "prix_unitaire": _num(df.iloc[i]["prix_unitaire"])} for i in range(len(df))]
+            lignes_calc, _err = lignes_depuis_editeur(df)
         else:
-            lignes = st.session_state.get("devis_lignes", [])
+            devis = st.session_state.get("devis_lignes", [])
+            vue = [{"id": l.get("_id"), "designation": l.get("designation"),
+                    "quantite": l.get("quantite"), "prix_unitaire": l.get("prix_unitaire")}
+                   for l in devis]
+            lignes_calc = devis
         tva = _num(st.session_state.get(pref + "tva"))
         marge = _num(st.session_state.get(pref + "marge"))
         rtype = st.session_state.get(pref + "remise_type", "%")
         rval = _num(st.session_state.get(pref + "remise_valeur"))
-        tot = calculer_totaux(lignes, marge, tva, rtype, rval)
+        tot = calculer_totaux(lignes_calc, marge, tva, rtype, rval)
         return {"contexte": "edition" if en_edition else "nouveau",
-                "nb_lignes": len(lignes),
-                "lignes": [{"designation": l.get("designation"), "quantite": l.get("quantite"),
-                            "prix_unitaire": l.get("prix_unitaire")} for l in lignes],
+                "nb_lignes": len(vue), "lignes": vue,
                 "total_ht": round(_num(tot.get("total_ht")), 2),
                 "montant_tva": round(_num(tot.get("montant_tva")), 2),
                 "total_ttc": round(_num(tot.get("total_ttc")), 2)}
@@ -4437,6 +4498,27 @@ def _assistant_executer(nom, args):
             st.session_state[pref + "remise_valeur"] = _num(args.get("remise_valeur"))
             applique["remise_valeur"] = _num(args.get("remise_valeur"))
         return {"ok": True, "applique": applique}
+
+    if nom in ("supprimer_ligne", "modifier_ligne"):
+        lid = args.get("id")
+        desc = _assistant_desc_ligne(lid, en_edition, etat)
+        if desc is None:
+            return {"erreur": f"ligne {lid} introuvable — appelle d'abord recapituler_devis."}
+        prop = {"type": "suppression" if nom == "supprimer_ligne" else "modification",
+                "id": lid, "desc": desc, "contexte": "edition" if en_edition else "nouveau"}
+        if nom == "modifier_ligne":
+            champs = {}
+            if args.get("quantite") is not None:
+                champs["quantite"] = _num(args.get("quantite"))
+            if args.get("prix_unitaire") is not None:
+                champs["prix_unitaire"] = _num(args.get("prix_unitaire"))
+            if not champs:
+                return {"erreur": "précise au moins quantite ou prix_unitaire."}
+            prop["champs"] = champs
+        st.session_state.setdefault("assistant_pending", []).append(prop)
+        return {"en_attente": True,
+                "message": f"Proposition enregistrée pour « {desc} ». "
+                           "En attente de validation de l'utilisateur (bouton Valider)."}
 
     return {"erreur": f"outil inconnu : {nom}"}
 
@@ -4541,6 +4623,20 @@ def _panneau_assistant(input_key="assistant_input"):
         txt = _assistant_texte(m.get("content"))
         if txt and m["role"] in ("user", "assistant"):
             st.chat_message(m["role"]).write(txt)
+
+    # Propositions de l'assistant en attente de validation (suppression / modification).
+    for i, item in enumerate(list(st.session_state.get("assistant_pending", []))):
+        if item["type"] == "suppression":
+            libelle = f"Supprimer « {item['desc']} »"
+        else:
+            libelle = f"Modifier « {item['desc']} » → {item.get('champs', {})}"
+        c1, c2, c3 = st.columns([5, 1, 1])
+        c1.warning(f"✋ À valider : **{libelle}**")
+        if c2.button("Valider", key=f"assistant_val_{input_key}_{i}", type="primary"):
+            _assistant_appliquer_pending(item)
+            st.session_state.assistant_pending.remove(item)
+        if c3.button("Annuler", key=f"assistant_ann_{input_key}_{i}"):
+            st.session_state.assistant_pending.remove(item)
 
     fichier = st.file_uploader("📎 Document ou plan (PDF / image) — optionnel",
                                type=["pdf", "png", "jpg", "jpeg"], key=input_key + "_file")
