@@ -5307,9 +5307,6 @@ def main():
                     placeholder="Ex. 3 fois le taux d'intérêt légal, indemnité forfaitaire de 40 € "
                                 "pour frais de recouvrement.")
                 ent["mention_facture"] = st.text_input("Mention en pied de facture", ent["mention_facture"])
-            if simple:
-                st.caption("Les conditions, mentions légales et pénalités sont gérées par "
-                           "l'administrateur et appliquées automatiquement.")
         if st.button("💾 Enregistrer mon entreprise", type="primary"):
             enregistrer_entreprise(ent)
             if logo_file is not None:
