@@ -287,3 +287,44 @@ def test_tester_cle_sans_cle(mod, monkeypatch):
     ok, msg = mod._assistant_tester_cle()
     assert ok is False
     assert "Aucune clé" in msg
+
+
+def test_prix_biblio_match(mod):
+    import pandas as pd
+    biblio = pd.DataFrame([
+        {"designation": "Radiateur 1000W", "unite": "u", "prix_fourniture": 120.0},
+        {"designation": "Pose PAC air/eau", "unite": "u", "prix_fourniture": 800.0},
+    ])
+    assert mod._prix_biblio(biblio, "Radiateur 1000W") == 120.0      # exact
+    assert mod._prix_biblio(biblio, "pose pac air/eau en applique") == 800.0  # inclusion
+    assert mod._prix_biblio(biblio, "chose inconnue") == 0.0
+    assert mod._prix_biblio(biblio, "") == 0.0
+
+
+def test_cap_hist_borne_et_commence_par_user(mod):
+    hist = []
+    for i in range(30):
+        hist.append({"role": "user", "content": f"q{i}"})
+        hist.append({"role": "assistant", "content": f"r{i}"})
+    out = mod._assistant_cap_hist(hist, 6)
+    assert len(out) <= 6
+    assert out[0]["role"] == "user"
+    # commence par user même si on coupe au milieu d'un tour
+    out2 = mod._assistant_cap_hist(hist, 5)
+    assert out2[0]["role"] == "user"
+
+
+def test_proposer_lignes_auto_prix(mod, monkeypatch):
+    import pandas as pd
+    monkeypatch.setattr(mod.st, "session_state", _SS())
+    biblio = pd.DataFrame([{"designation": "Radiateur 1000W", "unite": "u", "prix_fourniture": 120.0}])
+    monkeypatch.setattr(mod, "charger_bibliotheque", lambda: biblio)
+    r = mod._assistant_executer("proposer_lignes", {"lignes": [
+        {"designation": "Radiateur 1000W", "quantite": 3},
+        {"designation": "Article inconnu", "quantite": 1}]})
+    assert r["en_attente"] is True and r["nb"] == 2
+    assert r["prix_auto"] == 1 and r["prix_a_completer"] == 1
+    lot = mod.st.session_state["assistant_pending"][0]["lignes"]
+    prix = {l["designation"]: l["prix_unitaire"] for l in lot}
+    assert prix["Radiateur 1000W"] == 120.0
+    assert prix["Article inconnu"] == 0.0

@@ -4625,10 +4625,13 @@ SYSTEME_ASSISTANT = (
     "une ligne existante, appelle d'abord recapituler_devis pour obtenir son id, puis "
     "supprimer_ligne / modifier_ligne : ces actions sont de simples PROPOSITIONS que "
     "l'utilisateur doit valider par un bouton — dis-lui clairement qu'il doit valider. "
-    "Pour établir un devis COMPLET à partir d'un document/CCTP : extrais TOUTES les lignes "
-    "du lot d'un seul coup et appelle proposer_lignes UNE seule fois avec la liste complète "
-    "(ne les ajoute pas une par une). Mets un prix unitaire seulement si tu le trouves via "
-    "rechercher_bibliotheque ; sinon laisse 0 et dis à l'utilisateur de compléter les prix."
+    "Pour établir un devis COMPLET — que ce soit depuis un document/CCTP OU depuis une "
+    "simple description de l'utilisateur (ex. « fais un devis pour l'installation d'une PAC "
+    "air/eau avec 4 radiateurs ») — déduis TOUTES les lignes nécessaires et appelle "
+    "proposer_lignes UNE seule fois avec la liste complète (ne les ajoute pas une par une). "
+    "Les prix connus sont repris automatiquement de la bibliothèque ; laisse 0 pour les prix "
+    "inconnus et dis à l'utilisateur lesquels compléter. Reste réaliste sur les quantités : "
+    "ne les invente pas quand elles ne sont pas déductibles, mets 1 et signale-le."
 )
 
 # Prix API (USD par million de tokens, entrée/sortie) ; on compte ~1 $ ≈ 1 € (marge de sécu).
@@ -4637,6 +4640,21 @@ PRIX_MODELE = {
     "claude-sonnet-5-5": (2.0, 10.0),
 }
 ASSISTANT_BUDGET_MOIS_EUR = 5.0   # plafond mensuel de l'assistant (modifiable)
+# Garde-fous coût PAR message : plafond de tokens en sortie, nombre de tours d'outils,
+# et longueur de l'historique conservé (sinon chaque message renvoie — et paie — tout
+# le passé, qui gonfle sans limite).
+ASSISTANT_MAX_TOKENS = 1500
+ASSISTANT_TOURS_MAX = 6
+ASSISTANT_HIST_MAX = 16
+
+
+def _assistant_cap_hist(hist, n=ASSISTANT_HIST_MAX):
+    """Borne l'historique de chat aux n derniers tours (texte), en commençant par un
+    message « user » pour rester valide côté API."""
+    h = [m for m in hist if m.get("role") in ("user", "assistant")][-n:]
+    while h and h[0].get("role") != "user":
+        h.pop(0)
+    return h
 
 
 def _assistant_cout_appel(modele, usage) -> float:
@@ -4768,6 +4786,26 @@ OUTILS_ASSISTANT = [
                           "required": ["designation"]}}},
                       "required": ["lignes"]}},
 ]
+
+
+def _prix_biblio(biblio, designation) -> float:
+    """Prix fourniture d'un article de la bibliothèque correspondant à `designation`
+    (correspondance insensible à la casse : exacte prioritaire, sinon inclusion).
+    Renvoie 0.0 si rien de fiable."""
+    d = (_texte(designation) or "").strip().lower()
+    if not d or biblio is None or not len(biblio):
+        return 0.0
+    exact, partiel = None, None
+    for i in biblio.index:
+        nom = str(biblio.loc[i, "designation"]).strip().lower()
+        if not nom:
+            continue
+        if nom == d:
+            exact = _num(biblio.loc[i, "prix_fourniture"]); break
+        if partiel is None and (d in nom or nom in d):
+            partiel = _num(biblio.loc[i, "prix_fourniture"])
+    val = exact if exact is not None else partiel
+    return float(val) if val and val > 0 else 0.0
 
 
 def _assistant_desc_ligne(lid, en_edition, etat):
@@ -4936,12 +4974,28 @@ def _assistant_executer(nom, args):
                   for l in brut[:100] if _texte(l.get("designation"))]
         if not lignes:
             return {"erreur": "aucune ligne exploitable fournie."}
+        # Auto-remplissage des prix connus : pour chaque ligne à 0, on cherche une
+        # correspondance dans la bibliothèque (devis complet « prêt à chiffrer »).
+        auto = 0
+        try:
+            biblio = charger_bibliotheque()
+            for lg in lignes:
+                if lg["prix_unitaire"] <= 0:
+                    p = _prix_biblio(biblio, lg["designation"])
+                    if p > 0:
+                        lg["prix_unitaire"] = p
+                        auto += 1
+        except Exception:
+            pass
         st.session_state.setdefault("assistant_pending", []).append(
             {"type": "ajout_lot", "lignes": lignes,
              "contexte": "edition" if en_edition else "nouveau"})
-        return {"en_attente": True, "nb": len(lignes),
-                "message": f"{len(lignes)} ligne(s) proposée(s). En attente de validation "
-                           "de l'utilisateur (bouton « Valider le lot »)."}
+        manquants = sum(1 for lg in lignes if lg["prix_unitaire"] <= 0)
+        return {"en_attente": True, "nb": len(lignes), "prix_auto": auto,
+                "prix_a_completer": manquants,
+                "message": f"{len(lignes)} ligne(s) proposée(s), {auto} prix repris de ta "
+                           f"bibliothèque, {manquants} à compléter. En attente de validation "
+                           "(bouton « Valider le lot »)."}
 
     if nom in ("supprimer_ligne", "modifier_ligne"):
         lid = args.get("id")
@@ -5025,16 +5079,21 @@ def _bloc_document(fichier):
     return {"type": "image", "source": {"type": "base64", "media_type": media, "data": b64}}
 
 
-def _assistant_boucle(messages, cle, modele):
+def _assistant_boucle(messages, cle, modele, on_delta=None):
     """Exécute la boucle d'outils sur `messages` (modifiée en place) et renvoie le texte
-    concaténé des réponses de l'assistant. Garde-fou : au plus 8 tours d'outils."""
+    concaténé des réponses de l'assistant. `on_delta(txt)` reçoit le texte au fil de l'eau
+    (streaming) s'il est fourni. Garde-fous : tokens de sortie et nombre de tours plafonnés."""
     import anthropic
     client = anthropic.Anthropic(api_key=cle)
     textes = []
-    for _ in range(8):
-        rep = client.messages.create(
-            model=modele, max_tokens=4096, system=SYSTEME_ASSISTANT,
-            tools=OUTILS_ASSISTANT, messages=messages)
+    for _ in range(ASSISTANT_TOURS_MAX):
+        with client.messages.stream(
+                model=modele, max_tokens=ASSISTANT_MAX_TOKENS, system=SYSTEME_ASSISTANT,
+                tools=OUTILS_ASSISTANT, messages=messages) as flux:
+            if on_delta:
+                for fragment in flux.text_stream:
+                    on_delta(fragment)
+            rep = flux.get_final_message()
         try:
             _assistant_ajouter_cout(_assistant_cout_appel(modele, rep.usage))
         except Exception:
@@ -5123,24 +5182,37 @@ def _panneau_assistant(input_key="assistant_input"):
         note = saisie + (f"\n\n📎 *{fichier.name}*" if fichier is not None else "")
         st.chat_message("user").write(note)
         reponse = ""
+        # Placeholder pour l'affichage en streaming de la réponse.
+        zone = st.chat_message("assistant").empty()
+        buffer = []
+
+        def _flux(fragment):
+            buffer.append(fragment)
+            zone.markdown("".join(buffer))
+
         try:
-            with st.spinner("L'assistant réfléchit…"):
-                if fichier is not None:
-                    # Le document n'est envoyé QUE pour ce tour (hors historique persistant)
-                    # pour ne pas le renvoyer — et le payer — à chaque message suivant.
-                    bloc = _bloc_document(fichier)
-                    contenu = [{"type": "text", "text": saisie}] + ([bloc] if bloc else [])
-                    reponse = _assistant_boucle([{"role": "user", "content": contenu}],
-                                                cle, MODELE_ASSISTANT_DOC)
-                    st.session_state.assistant_chat.append({"role": "user", "content": note})
-                    st.session_state.assistant_chat.append({"role": "assistant", "content": reponse})
-                else:
-                    st.session_state.assistant_chat.append({"role": "user", "content": saisie})
-                    reponse = _assistant_boucle(st.session_state.assistant_chat, cle, MODELE_ASSISTANT)
+            if fichier is not None:
+                # Le document n'est envoyé QUE pour ce tour (hors historique persistant)
+                # pour ne pas le renvoyer — et le payer — à chaque message suivant.
+                bloc = _bloc_document(fichier)
+                contenu = [{"type": "text", "text": saisie}] + ([bloc] if bloc else [])
+                reponse = _assistant_boucle([{"role": "user", "content": contenu}],
+                                            cle, MODELE_ASSISTANT_DOC, on_delta=_flux)
+            else:
+                # Copie de travail : la boucle y ajoute les blocs d'outils, qui ne polluent
+                # donc pas l'historique persistant (gardé en texte propre et borné).
+                hist = _assistant_cap_hist(st.session_state.assistant_chat)
+                msgs = [dict(m) for m in hist] + [{"role": "user", "content": saisie}]
+                reponse = _assistant_boucle(msgs, cle, MODELE_ASSISTANT, on_delta=_flux)
         except Exception as exc:
             st.error(f"Erreur de l'assistant : {exc}")
+        st.session_state.assistant_chat.append({"role": "user", "content": note})
+        # Toujours un contenu non vide côté assistant (sinon l'API refuse au tour suivant).
+        st.session_state.assistant_chat.append(
+            {"role": "assistant", "content": reponse or "(action effectuée)"})
+        st.session_state.assistant_chat = _assistant_cap_hist(st.session_state.assistant_chat)
         if reponse:
-            st.chat_message("assistant").write(reponse)
+            zone.markdown(reponse)
 
 
 def page_assistant():
