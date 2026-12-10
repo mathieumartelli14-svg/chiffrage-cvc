@@ -4733,10 +4733,23 @@ def page_analyse():
     c3.metric("Factures (total)", int(tableau["Factures"].sum()) if len(tableau) else 0)
     c4.metric("Assistant ce mois", f"{tableau['Assistant € (mois)'].sum():.2f} €" if len(tableau) else "0 €")
 
-    if len(tableau):
-        st.dataframe(tableau, width="stretch", hide_index=True)
-    else:
+    if not len(tableau):
         st.info("Aucune donnée pour l'instant.")
+        return
+
+    st.dataframe(tableau, width="stretch", hide_index=True)
+
+    g1, g2 = st.columns(2)
+    with g1:
+        st.markdown("###### Devis & factures par compte")
+        st.bar_chart(tableau.set_index("Compte")[["Devis", "Factures"]])
+    with g2:
+        st.markdown("###### Clients & biblio par compte")
+        st.bar_chart(tableau.set_index("Compte")[["Clients", "Biblio"]])
+
+    if tableau["Assistant € (mois)"].sum() > 0:
+        st.markdown("###### Coût assistant ce mois par compte (€)")
+        st.bar_chart(tableau.set_index("Compte")[["Assistant € (mois)"]])
 
 
 # ----------------------------------------------------------------------------
