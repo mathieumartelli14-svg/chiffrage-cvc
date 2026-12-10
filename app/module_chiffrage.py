@@ -4325,6 +4325,16 @@ def _assistant_ajouter_cout(cout: float) -> float:
     _reglage_ecrire(_owner(), f"assistant_cout_{_assistant_mois()}", valeur=f"{total:.6f}")
     return total
 
+
+def _assistant_budget() -> float:
+    """Budget mensuel de l'assistant (réglable dans l'UI, défaut = constante)."""
+    row = _reglage_lire(_owner(), "assistant_budget")
+    try:
+        v = float(row[0]) if row and row[0] is not None else None
+        return v if v and v > 0 else ASSISTANT_BUDGET_MOIS_EUR
+    except Exception:
+        return ASSISTANT_BUDGET_MOIS_EUR
+
 OUTILS_ASSISTANT = [
     {"name": "rechercher_bibliotheque",
      "description": "Cherche des ouvrages dans la bibliothèque de prix de l'utilisateur.",
@@ -4674,7 +4684,7 @@ def _panneau_assistant(input_key="assistant_input"):
 
     # Barre d'utilisation (coût estimé du mois / budget).
     cout = _assistant_cout_mois()
-    budget = ASSISTANT_BUDGET_MOIS_EUR
+    budget = _assistant_budget()
     frac = min(cout / budget, 1.0) if budget else 0.0
     st.progress(frac, text=f"Utilisation ce mois : {round(frac * 100)} %")
 
@@ -4752,6 +4762,15 @@ def page_assistant():
 def page_analyse():
     """Tableau de bord admin : utilisation de l'app par compte (tous les owners)."""
     st.markdown("#### 📊 Analyse — utilisation (tous les comptes)")
+
+    with st.expander("⚙️ Réglage — budget mensuel de l'assistant"):
+        actuel = _assistant_budget()
+        nv = st.number_input("Budget mensuel de l'assistant (€)", min_value=0.0, step=1.0,
+                             value=float(actuel), key="admin_budget_assistant")
+        if abs(nv - actuel) > 1e-9:
+            _reglage_ecrire(_owner(), "assistant_budget", valeur=f"{nv:.2f}")
+            st.success(f"Budget mis à jour : {nv:.0f} € / mois")
+
     eng = get_engine()
 
     def grouper(requete):
@@ -4777,6 +4796,26 @@ def page_analyse():
     except Exception:
         pass
 
+    # CA facturé (HT) par compte : on parse les factures.
+    ca = {}
+    try:
+        with eng.begin() as con:
+            for r in con.execute(text("SELECT owner, lignes_json, marge_pct, tva_pct, "
+                                      "remise_type, remise_valeur FROM factures")):
+                try:
+                    lg = json.loads(r[1]) if r[1] else []
+                except Exception:
+                    lg = []
+                tot = calculer_totaux(lg, _num(r[2]), _num(r[3]), r[4] or "%", _num(r[5]))
+                ca[r[0]] = ca.get(r[0], 0.0) + _num(tot.get("total_ht"))
+    except Exception:
+        pass
+
+    # Devis par mois (tous comptes) pour la courbe d'activité.
+    par_mois = grouper("SELECT substr(date_devis,1,7) AS mois, COUNT(*) FROM devis "
+                       "WHERE date_devis IS NOT NULL AND date_devis <> '' "
+                       "GROUP BY substr(date_devis,1,7)")
+
     owners = set(devis) | set(fact) | set(clients) | set(ouvrages) | set(cout) | set(last_d) | set(last_f)
     try:
         with eng.begin() as con:
@@ -4794,6 +4833,7 @@ def page_analyse():
         return max(ds) if ds else "—"
 
     lignes = [{"Compte": o, "Devis": int(devis.get(o, 0)), "Factures": int(fact.get(o, 0)),
+               "CA facturé (€)": round(ca.get(o, 0.0), 2),
                "Clients": int(clients.get(o, 0)), "Biblio": int(ouvrages.get(o, 0)),
                "Dernière activité": derniere(o), "Assistant € (mois)": round(cout.get(o, 0.0), 2)}
               for o in sorted(owners)]
@@ -4803,7 +4843,7 @@ def page_analyse():
     c1.metric("Comptes", len(owners))
     c2.metric("Devis (total)", int(tableau["Devis"].sum()) if len(tableau) else 0)
     c3.metric("Factures (total)", int(tableau["Factures"].sum()) if len(tableau) else 0)
-    c4.metric("Assistant ce mois", f"{tableau['Assistant € (mois)'].sum():.2f} €" if len(tableau) else "0 €")
+    c4.metric("CA facturé (total)", f"{tableau['CA facturé (€)'].sum():,.0f} €" if len(tableau) else "0 €")
 
     if not len(tableau):
         st.info("Aucune donnée pour l'instant.")
@@ -4822,6 +4862,11 @@ def page_analyse():
     if tableau["Assistant € (mois)"].sum() > 0:
         st.markdown("###### Coût assistant ce mois par compte (€)")
         st.bar_chart(tableau.set_index("Compte")[["Assistant € (mois)"]])
+
+    if par_mois:
+        serie = pd.DataFrame(sorted(par_mois.items()), columns=["Mois", "Devis"]).set_index("Mois")
+        st.markdown("###### Devis créés par mois (tous comptes)")
+        st.line_chart(serie)
 
 
 # ----------------------------------------------------------------------------
