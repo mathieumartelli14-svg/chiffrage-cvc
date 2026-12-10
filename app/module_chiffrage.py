@@ -4780,24 +4780,7 @@ def page_assistant():
 def page_analyse():
     """Tableau de bord admin : utilisation de l'app par compte (tous les owners)."""
     st.markdown("#### 📊 Analyse — utilisation (tous les comptes)")
-
-    with st.expander("⚙️ Réglage — assistant IA"):
-        actuel = _assistant_budget()
-        nv = st.number_input("Budget mensuel de l'assistant (€)", min_value=0.0, step=1.0,
-                             value=float(actuel), key="admin_budget_assistant")
-        if abs(nv - actuel) > 1e-9:
-            _reglage_ecrire(_owner(), "assistant_budget", valeur=f"{nv:.2f}")
-            st.success(f"Budget mis à jour : {nv:.0f} € / mois")
-
-        actif = _assistant_clients_actif()
-        nv_actif = st.checkbox("Activer l'assistant pour les comptes clients", value=actif,
-                               key="admin_assistant_clients")
-        st.caption("⚠️ Les usages des clients consomment TA clé API. Chaque client est "
-                   f"plafonné séparément (défaut {ASSISTANT_BUDGET_MOIS_EUR:.0f} €/mois).")
-        if nv_actif != actif:
-            _reglage_ecrire(_admin_owner(), "assistant_clients_actif", valeur="1" if nv_actif else "0")
-            st.success("Assistant clients " + ("activé" if nv_actif else "désactivé"))
-
+    st.caption("Réglages de l'assistant (budget, accès clients) : onglet Réglages avancés → Assistant IA.")
     eng = get_engine()
 
     def grouper(requete):
@@ -5276,7 +5259,7 @@ def main():
             ecran_ensembles()
 
     # ---- MON ENTREPRISE (identité, présentation des devis, tarif horaire) ----
-    def ecran_identite():
+    def ecran_identite(simple=False):
         st.caption("Ces informations apparaissent en tête et en pied de chaque devis. "
                    "Un champ laissé vide n'est simplement pas imprimé.")
         g, d = st.columns(2, gap="large")
@@ -5304,22 +5287,29 @@ def main():
             ent["rc_pro_police"] = st.text_input("N° police RC pro", ent["rc_pro_police"])
             ent["qualifications"] = st.text_input("Qualifications", ent["qualifications"],
                                                   placeholder="Ex. RGE QualiPAC, Qualibat 5211")
-            st.markdown("**Conditions du devis**")
-            ent["conditions_reglement"] = st.text_area("Conditions de règlement", ent["conditions_reglement"])
-            ent["validite_jours"] = st.text_input("Validité du devis (jours)", ent["validite_jours"] or "30")
-            ent["acompte_pct"] = st.text_input("Acompte demandé à la commande (%)", ent["acompte_pct"],
-                                               placeholder="Vide = pas d'acompte")
-            ent["mention_devis"] = st.text_input("Mention en pied de devis",
-                                                 ent["mention_devis"] or MENTION_DEVIS_DEFAUT)
+            if not simple:
+                st.markdown("**Conditions du devis**")
+                ent["conditions_reglement"] = st.text_area("Conditions de règlement",
+                                                           ent["conditions_reglement"])
+                ent["validite_jours"] = st.text_input("Validité du devis (jours)",
+                                                      ent["validite_jours"] or "30")
+                ent["acompte_pct"] = st.text_input("Acompte demandé à la commande (%)",
+                                                   ent["acompte_pct"], placeholder="Vide = pas d'acompte")
+                ent["mention_devis"] = st.text_input("Mention en pied de devis",
+                                                     ent["mention_devis"] or MENTION_DEVIS_DEFAUT)
             st.markdown("**Facturation**")
             st.caption("Coordonnées bancaires : imprimées sur la facture, jamais sur le devis.")
             ent["iban"] = st.text_input("IBAN", ent["iban"], placeholder="FR76 ...")
             ent["bic"] = st.text_input("BIC", ent["bic"])
-            ent["penalites_retard"] = st.text_area(
-                "Pénalités de retard", ent["penalites_retard"],
-                placeholder="Ex. 3 fois le taux d'intérêt légal, indemnité forfaitaire de 40 € "
-                            "pour frais de recouvrement.")
-            ent["mention_facture"] = st.text_input("Mention en pied de facture", ent["mention_facture"])
+            if not simple:
+                ent["penalites_retard"] = st.text_area(
+                    "Pénalités de retard", ent["penalites_retard"],
+                    placeholder="Ex. 3 fois le taux d'intérêt légal, indemnité forfaitaire de 40 € "
+                                "pour frais de recouvrement.")
+                ent["mention_facture"] = st.text_input("Mention en pied de facture", ent["mention_facture"])
+            if simple:
+                st.caption("Les conditions, mentions légales et pénalités sont gérées par "
+                           "l'administrateur et appliquées automatiquement.")
         if st.button("💾 Enregistrer mon entreprise", type="primary"):
             enregistrer_entreprise(ent)
             if logo_file is not None:
@@ -5366,6 +5356,51 @@ def main():
         st.header("🔑 Comptes utilisateurs" if est_admin else "🔑 Mon mot de passe")
         panneau_comptes(st)
 
+    # ---- RÉGLAGES (menu unique, adaptatif au rôle) ----
+    def _reglages_assistant_admin():
+        st.caption("Réglages de l'assistant IA (admin).")
+        actuel = _assistant_budget()
+        nv = st.number_input("Budget mensuel de l'assistant (€)", min_value=0.0, step=1.0,
+                             value=float(actuel), key="admin_budget_assistant")
+        if abs(nv - actuel) > 1e-9:
+            _reglage_ecrire(_owner(), "assistant_budget", valeur=f"{nv:.2f}")
+            st.success(f"Budget mis à jour : {nv:.0f} € / mois")
+        actif = _assistant_clients_actif()
+        nv_actif = st.checkbox("Activer l'assistant pour les comptes clients", value=actif,
+                               key="admin_assistant_clients")
+        st.caption("⚠️ Les usages des clients consomment TA clé API. Chaque client est "
+                   f"plafonné séparément (défaut {ASSISTANT_BUDGET_MOIS_EUR:.0f} €/mois).")
+        if nv_actif != actif:
+            _reglage_ecrire(_admin_owner(), "assistant_clients_actif", valeur="1" if nv_actif else "0")
+            st.success("Assistant clients " + ("activé" if nv_actif else "désactivé"))
+
+    def page_reglages():
+        if est_admin:
+            st.header("⚙️ Réglages avancés")
+            o = st.tabs(["Mon entreprise", "Présentation", "Tarif horaire",
+                         "Assistant IA", "Comptes clients"])
+            with o[0]:
+                ecran_identite()
+            with o[1]:
+                ecran_presentation()
+            with o[2]:
+                ecran_tarif_horaire()
+            with o[3]:
+                _reglages_assistant_admin()
+            with o[4]:
+                panneau_comptes(st)
+        else:
+            st.header("⚙️ Mes réglages")
+            o = st.tabs(["Mon entreprise", "Présentation", "Tarif horaire", "Mot de passe"])
+            with o[0]:
+                ecran_identite(simple=True)
+            with o[1]:
+                ecran_presentation()
+            with o[2]:
+                ecran_tarif_horaire()
+            with o[3]:
+                panneau_comptes(st)
+
     # ---- ACCUEIL ----
     def page_accueil():
         st.header(f"🏠 {_texte(ent.get('raison_sociale')) or 'Bienvenue'}")
@@ -5373,7 +5408,7 @@ def main():
             st.info("Première utilisation ? Commence par ta fiche entreprise : "
                     "elle apparaît en tête de chaque devis.")
             if st.button("🏢 Remplir Mon entreprise"):
-                st.switch_page(p_entreprise)
+                st.switch_page(p_reglages)
 
         en_cours = len(st.session_state.devis_lignes) if not st.session_state.get("nd_enregistre") else 0
         r1, r2, r3 = st.columns(3)
@@ -5436,9 +5471,8 @@ def main():
     p_factures = st.Page(page_mes_factures, title="Mes factures", icon="🧾", url_path="mes-factures")
     p_clients = st.Page(page_clients, title="Mes clients", icon="👥", url_path="mes-clients")
     p_prix = st.Page(page_mes_prix, title="Mes prix", icon="📚", url_path="mes-prix")
-    p_entreprise = st.Page(page_entreprise, title="Mon entreprise", icon="🏢", url_path="mon-entreprise")
-    p_comptes = st.Page(page_comptes, icon="🔑", url_path="comptes",
-                        title="Comptes utilisateurs" if est_admin else "Mon mot de passe")
+    p_reglages = st.Page(page_reglages, icon="⚙️", url_path="reglages",
+                         title="Réglages avancés" if est_admin else "Réglages")
     p_assistant = st.Page(page_assistant, title="Assistant (bêta)", icon="🤖", url_path="assistant")
     p_analyse = st.Page(page_analyse, title="Analyse", icon="📊", url_path="analyse")
     # Assistant : admin toujours ; clients seulement si l'admin l'a activé (consomme la clé API).
@@ -5447,7 +5481,7 @@ def main():
     menu = {"": [p_accueil],
             "Devis & factures": devis_factures,
             "Carnet": [p_clients, p_prix],
-            "Réglages": [p_entreprise, p_comptes]}
+            "Réglages": [p_reglages]}
     if est_admin:
         menu["Admin"] = [p_analyse]
     page = st.navigation(menu)
