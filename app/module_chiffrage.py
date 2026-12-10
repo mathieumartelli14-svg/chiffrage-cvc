@@ -1804,7 +1804,10 @@ class _PDFDevis(FPDF):
 
     def euro(self, x) -> str:
         dev = self.mef.get("devise", "EUR")
-        aff = "EUR(€)" if dev == "EUR" and self.police_nom == "DejaVu" else dev
+        if dev == "EUR":
+            aff = "€" if self.police_nom == "DejaVu" else "EUR"
+        else:
+            aff = dev
         return f"{_num(x):,.2f}".replace(",", " ").replace(".", ",") + f" {aff}"
 
     def filet(self, y, couleur=GRIS_FILET, epaisseur=0.3, x=None, largeur=LARGEUR_UTILE):
