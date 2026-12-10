@@ -3336,8 +3336,8 @@ def dialog_modifier_devis(numero, taux_horaire):
         st.warning(f"TVA enregistrée ({_num(rec.get('tva_pct')):g} %) hors liste autorisée : "
                    "remplacée par 20 %, vérifie avant d'enregistrer.")
 
-    # ---- Assistant IA (fenêtre dans le devis en édition) — réservé à l'admin ----
-    if st.session_state.get("is_admin"):
+    # ---- Assistant IA (fenêtre dans le devis en édition) — admin, ou clients si activé ----
+    if _assistant_visible():
         with st.expander("🤖 Assistant IA (bêta) — demande-lui de modifier ce devis"):
             _panneau_assistant(input_key="ed_assistant_input")
 
@@ -4046,10 +4046,10 @@ def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
         st.success(f"Devis {numero} enregistré. Si tu le modifies, clique de nouveau sur "
                    "« Enregistrer » pour le mettre à jour. Sinon : « 🆕 Nouveau devis vierge ».")
 
-    # ---- Assistant IA (fenêtre dans le devis) — réservé à l'admin (consomme la clé API) ----
+    # ---- Assistant IA (fenêtre dans le devis) — admin, ou clients si activé ----
     # NB : la clé du chat NE DOIT PAS commencer par nd_/f_ — sinon _conserver_saisie
     # tenterait de réécrire la valeur d'un st.chat_input (interdit) -> crash.
-    if st.session_state.get("is_admin"):
+    if _assistant_visible():
         with st.expander("🤖 Assistant IA (bêta) — demande-lui de remplir le devis"):
             _panneau_assistant(input_key="assistant_input_devis")
 
@@ -4327,13 +4327,28 @@ def _assistant_ajouter_cout(cout: float) -> float:
 
 
 def _assistant_budget() -> float:
-    """Budget mensuel de l'assistant (réglable dans l'UI, défaut = constante)."""
+    """Budget mensuel de l'assistant pour le compte courant (réglable, défaut = constante).
+    Chaque compte (admin ou client) est plafonné séparément via son propre réglage."""
     row = _reglage_lire(_owner(), "assistant_budget")
     try:
         v = float(row[0]) if row and row[0] is not None else None
         return v if v and v > 0 else ASSISTANT_BUDGET_MOIS_EUR
     except Exception:
         return ASSISTANT_BUDGET_MOIS_EUR
+
+
+def _assistant_clients_actif() -> bool:
+    """Vrai si l'admin a activé l'assistant pour les comptes clients (réglage global)."""
+    try:
+        row = _reglage_lire(_admin_owner(), "assistant_clients_actif")
+        return bool(row and row[0] == "1")
+    except Exception:
+        return False
+
+
+def _assistant_visible() -> bool:
+    """Qui voit l'assistant : l'admin toujours ; les clients seulement si activé."""
+    return bool(st.session_state.get("is_admin")) or _assistant_clients_actif()
 
 OUTILS_ASSISTANT = [
     {"name": "rechercher_bibliotheque",
@@ -4763,13 +4778,22 @@ def page_analyse():
     """Tableau de bord admin : utilisation de l'app par compte (tous les owners)."""
     st.markdown("#### 📊 Analyse — utilisation (tous les comptes)")
 
-    with st.expander("⚙️ Réglage — budget mensuel de l'assistant"):
+    with st.expander("⚙️ Réglage — assistant IA"):
         actuel = _assistant_budget()
         nv = st.number_input("Budget mensuel de l'assistant (€)", min_value=0.0, step=1.0,
                              value=float(actuel), key="admin_budget_assistant")
         if abs(nv - actuel) > 1e-9:
             _reglage_ecrire(_owner(), "assistant_budget", valeur=f"{nv:.2f}")
             st.success(f"Budget mis à jour : {nv:.0f} € / mois")
+
+        actif = _assistant_clients_actif()
+        nv_actif = st.checkbox("Activer l'assistant pour les comptes clients", value=actif,
+                               key="admin_assistant_clients")
+        st.caption("⚠️ Les usages des clients consomment TA clé API. Chaque client est "
+                   f"plafonné séparément (défaut {ASSISTANT_BUDGET_MOIS_EUR:.0f} €/mois).")
+        if nv_actif != actif:
+            _reglage_ecrire(_admin_owner(), "assistant_clients_actif", valeur="1" if nv_actif else "0")
+            st.success("Assistant clients " + ("activé" if nv_actif else "désactivé"))
 
     eng = get_engine()
 
@@ -5414,8 +5438,8 @@ def main():
                         title="Comptes utilisateurs" if est_admin else "Mon mot de passe")
     p_assistant = st.Page(page_assistant, title="Assistant (bêta)", icon="🤖", url_path="assistant")
     p_analyse = st.Page(page_analyse, title="Analyse", icon="📊", url_path="analyse")
-    # L'assistant IA est réservé à l'admin (toi) : il consomme la clé API de l'app.
-    devis_factures = ([p_devis_hub, p_assistant, p_factures] if est_admin
+    # Assistant : admin toujours ; clients seulement si l'admin l'a activé (consomme la clé API).
+    devis_factures = ([p_devis_hub, p_assistant, p_factures] if _assistant_visible()
                       else [p_devis_hub, p_factures])
     menu = {"": [p_accueil],
             "Devis & factures": devis_factures,
