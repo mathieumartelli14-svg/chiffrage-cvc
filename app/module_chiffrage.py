@@ -3279,6 +3279,42 @@ def choix_mise_en_forme_devis(mef_entreprise, surcharge, cle, options_init=""):
 # ----------------------------------------------------------------------------
 # ÉDITION D'UN DEVIS EXISTANT
 # ----------------------------------------------------------------------------
+def _nouvel_id() -> str:
+    """Fabrique UNIQUE d'identifiant de ligne de devis. Tout le code passe par ici
+    (jamais token_hex en direct pour une ligne) : aucune ligne ne peut se retrouver
+    sans id, et le format se règle à un seul endroit. 8 octets = collision négligeable."""
+    return pysecrets.token_hex(8)
+
+
+def _assurer_ids_uniques(lignes):
+    """Garantit un _id non vide ET unique pour chaque ligne (liste de dicts).
+    Réassigne les ids manquants ou déjà vus. Modifie et renvoie la liste.
+    Point de passage à appeler à chaque matérialisation des lignes."""
+    vus = set()
+    for lg in lignes:
+        i = lg.get("_id")
+        if not (isinstance(i, str) and i) or i in vus:
+            i = _nouvel_id()
+            lg["_id"] = i
+        vus.add(i)
+    return lignes
+
+
+def _assurer_ids_uniques_df(df):
+    """Même garantie pour un DataFrame de lignes (colonne _id). Renvoie le df."""
+    if "_id" not in df.columns:
+        df["_id"] = [_nouvel_id() for _ in range(len(df))]
+        return df
+    vus, ids = set(), []
+    for v in df["_id"].tolist():
+        if not (isinstance(v, str) and v) or v in vus:
+            v = _nouvel_id()
+        vus.add(v)
+        ids.append(v)
+    df["_id"] = ids
+    return df
+
+
 def _df_edition(lignes) -> pd.DataFrame:
     """Lignes JSON -> DataFrame pour l'éditeur (colonne « ordre » pour réordonner)."""
     df = pd.DataFrame(lignes)
@@ -3286,10 +3322,9 @@ def _df_edition(lignes) -> pd.DataFrame:
         if c not in df.columns:
             df[c] = None
     df = df[COLS_EDITION].reset_index(drop=True)
-    # Identifiant stable par ligne : sert d'ancre a la mise en forme (gras/souligne)
-    # pour viser la bonne ligne meme apres un reordonnancement ou un ajout.
-    df["_id"] = [v if (isinstance(v, str) and v) else pysecrets.token_hex(4)
-                 for v in df["_id"]]
+    # Identifiant stable ET unique par ligne : sert d'ancre à la mise en forme et à
+    # toute opération par _id (suppression, modif), même après réordonnancement/ajout.
+    df = _assurer_ids_uniques_df(df)
     # Types forcés : sur un devis sans ligne, pandas typerait les colonnes texte
     # en float et st.data_editor refuserait de les éditer.
     df["ordre"] = pd.Series([float(i) for i in range(1, len(df) + 1)], index=df.index, dtype=float)
@@ -3390,7 +3425,7 @@ def lignes_depuis_colle(texte) -> list:
         qte = _num_fr(cols[1]) if len(cols) > 1 and cols[1] else 1.0
         unite = (cols[2] if len(cols) > 2 and cols[2] else "u")
         pu = _num_fr(cols[3]) if len(cols) > 3 and cols[3] else 0.0
-        lignes.append({"_id": pysecrets.token_hex(4), "groupe": "", "designation": desig,
+        lignes.append({"_id": _nouvel_id(), "groupe": "", "designation": desig,
                        "unite": unite, "quantite": qte, "prix_unitaire": pu,
                        "prix_fourniture": pu, "mo_unit": 0.0, "mo_active": False,
                        "montant_ht": qte * pu, "option": False})
@@ -3512,9 +3547,15 @@ def dialog_modifier_devis(numero, taux_horaire):
     # Les lignes ajoutees dans la grille ou depuis la bibliotheque arrivent sans _id :
     # on leur en donne un (stable) avant toute mise en forme pour viser la bonne ligne.
     _ids = edite["_id"].tolist() if "_id" in edite.columns else []
-    if any(not (isinstance(v, str) and v) for v in _ids):
-        edite["_id"] = [v if (isinstance(v, str) and v) else pysecrets.token_hex(4)
-                        for v in _ids]
+    vus = set()
+    doublon = False
+    for v in _ids:
+        if not (isinstance(v, str) and v) or v in vus:
+            doublon = True
+            break
+        vus.add(v)
+    if doublon:
+        edite = _assurer_ids_uniques_df(edite)
         _figer_edition(etat, edite)
         st.rerun(scope="fragment")
 
@@ -3545,7 +3586,7 @@ def dialog_modifier_devis(numero, taux_horaire):
                 mo = prix_mo(_num(o.get("temps_mo")), _num(o.get("nb_poseurs")),
                              _num(o.get("taux_horaire")) or taux_horaire)
                 sans_mo = st.session_state.get("ed_sans_mo", False)
-                nouvelle = {"_id": pysecrets.token_hex(4),
+                nouvelle = {"_id": _nouvel_id(),
                             "ordre": _num(edite["ordre"].max()) + 1, "groupe": "",
                             "designation": _texte(o.get("designation")), "unite": _texte(o.get("unite")),
                             "quantite": qte, "prix_unitaire": fourn + (0 if sans_mo else mo),
@@ -3707,7 +3748,7 @@ def _prix_ouvrage(o, taux_horaire):
 def _nouvelle_ligne(designation="", unite="u", quantite=1.0, fourn=0.0, mo=0.0, groupe="",
                     pu=None, mo_active=True) -> dict:
     """Ligne de devis en cours de saisie (« _id » sert de clé aux champs à l'écran)."""
-    return {"_id": pysecrets.token_hex(4), "groupe": groupe, "designation": designation,
+    return {"_id": _nouvel_id(), "groupe": groupe, "designation": designation,
             "unite": unite or "u", "quantite": float(quantite), "prix_fourniture": fourn,
             "mo_unit": mo, "mo_active": mo_active,
             "prix_unitaire": fourn + mo if pu is None else pu}
@@ -3957,13 +3998,15 @@ def grille_lignes_devis(lignes) -> list:
                 True if _vide(orig.get("mo_active")) else bool(orig.get("mo_active")))
             ident = orig.get("_id")
         else:
-            fourn, mo, mo_active, ident = pu, 0.0, False, pysecrets.token_hex(4)
+            fourn, mo, mo_active, ident = pu, 0.0, False, _nouvel_id()
         nouvelles.append({"_id": ident, "groupe": _texte(r.get("Section")), "designation": desig,
                           "unite": unite or "u", "quantite": q, "prix_fourniture": fourn,
                           "mo_unit": mo, "mo_active": bool(mo_active), "prix_unitaire": pu,
                           "montant_ht": q * pu,
                           "option": False if _vide(r.get("Option")) else bool(r.get("Option"))})
-    return nouvelles
+    # Deux lignes du tableau peuvent pointer le même _id d'origine (copier-coller) :
+    # on garantit l'unicité avant de rendre les lignes.
+    return _assurer_ids_uniques(nouvelles)
 
 
 def _carte_format(texte):
@@ -4177,8 +4220,7 @@ def editeur_mise_en_forme_ligne(designations, prefixe):
 
 def onglet_nouveau_devis(ent, mef_entreprise, taux_horaire):
     lignes = st.session_state.devis_lignes
-    for lg in lignes:
-        lg.setdefault("_id", pysecrets.token_hex(4))
+    _assurer_ids_uniques(lignes)
     biblio, clients, devis = charger_bibliotheque(), charger_clients(), charger_devis()
     ensembles = charger_ensembles()
     numero = st.session_state.numero_courant
@@ -4605,7 +4647,7 @@ def _assistant_desc_ligne(lid, en_edition, etat):
 
 
 def _assistant_ligne_neuve(l):
-    return {"_id": pysecrets.token_hex(4), "groupe": "",
+    return {"_id": _nouvel_id(), "groupe": "",
             "designation": _texte(l.get("designation")), "unite": _texte(l.get("unite")) or "u",
             "quantite": _num(l.get("quantite"), 1), "prix_unitaire": _num(l.get("prix_unitaire"), 0.0),
             "option": False, "mo_active": True}
@@ -4686,13 +4728,13 @@ def _assistant_executer(nom, args):
         if en_edition:
             df = etat["df"]
             ordre = (_num(df["ordre"].max()) + 1) if len(df) else 1
-            nouvelle = {"_id": pysecrets.token_hex(4), "ordre": ordre, "groupe": "",
+            nouvelle = {"_id": _nouvel_id(), "ordre": ordre, "groupe": "",
                         "designation": designation, "unite": unite,
                         "quantite": quantite, "prix_unitaire": prix,
                         "option": False, "mo_active": True}
             _figer_edition(etat, pd.concat([df, pd.DataFrame([nouvelle])], ignore_index=True))
             return {"ok": True, "ligne_ajoutee": designation, "contexte": "edition"}
-        ligne = {"_id": pysecrets.token_hex(4), "groupe": "", "designation": designation,
+        ligne = {"_id": _nouvel_id(), "groupe": "", "designation": designation,
                  "unite": unite, "quantite": quantite, "prix_unitaire": prix,
                  "option": False, "mo_active": True}
         st.session_state.devis_lignes = st.session_state.get("devis_lignes", []) + [ligne]
